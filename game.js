@@ -45,6 +45,9 @@ const FACE_COLORS = {
   '-z': GRN     // back
 };
 
+/* ---------------- constants ---------------- */
+const CAM_D = 9;
+
 /* ---------------- device detection ---------------- */
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const isCoarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
@@ -80,6 +83,7 @@ function readInsets() {
 }
 
 function resize() {
+  clearDrags();
   const vv = window.visualViewport;
   const w = vv ? vv.width : window.innerWidth;
   const h = vv ? vv.height : window.innerHeight;
@@ -115,6 +119,10 @@ const Q = {
     ];
   },
   inv(q) { return [q[0], -q[1], -q[2], -q[3]]; },
+  norm(q) {
+    const l = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+    return [q[0] / l, q[1] / l, q[2] / l, q[3] / l];
+  },
   axisAngle(ax, ay, az, a) {
     const s = Math.sin(a / 2), c = Math.cos(a / 2);
     return [c, ax * s, ay * s, az * s];
@@ -167,7 +175,7 @@ function applyMove(axis, layer, dir = -1) { // commit instantly
   const qa = moveQuat(axis, dir);
   for (const c of cubies) {
     if (c[axis] !== layer) continue;
-    c.q = Q.mul(qa, c.q);
+    c.q = Q.norm(Q.mul(qa, c.q));
     const p = Q.rot(qa, [c.x, c.y, c.z]);
     c.x = Math.round(p[0]); c.y = Math.round(p[1]); c.z = Math.round(p[2]);
   }
@@ -197,6 +205,220 @@ function isSolved() {
   return true;
 }
 
+/* ---------------- Web Audio SFX engine ---------------- */
+const SFX = (() => {
+  let audioCtx = null;
+  let master = null;
+  let comp = null;
+  let noiseBuf = null;
+  let muted = false;
+  let eventCount = 0;
+  let lastEvent = null;
+  let lastSliderTickAt = 0;
+  const _log = [];
+
+  try {
+    muted = localStorage.getItem('rubix_muted') === '1';
+  } catch (e) { muted = false; }
+
+  function record(name) {
+    eventCount++;
+    lastEvent = name;
+    if (typeof window !== 'undefined' && window.__RUBIX_TEST__) {
+      _log.push({ name, t: performance.now() });
+      if (_log.length > 200) _log.shift();
+    }
+  }
+
+  function ensureCtx() {
+    if (audioCtx) return audioCtx;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    try {
+      audioCtx = new AC();
+      comp = audioCtx.createDynamicsCompressor();
+      comp.threshold.value = -14;
+      comp.knee.value = 18;
+      comp.ratio.value = 6;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.12;
+      master = audioCtx.createGain();
+      master.gain.value = muted ? 0 : 0.6;
+      master.connect(comp);
+      comp.connect(audioCtx.destination);
+      const len = Math.floor(audioCtx.sampleRate * 0.5);
+      noiseBuf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+      const data = noiseBuf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    } catch (e) {
+      audioCtx = null;
+    }
+    return audioCtx;
+  }
+
+  function unlock() {
+    const ac = ensureCtx();
+    if (!ac) return;
+    if (ac.state === 'suspended') {
+      try { ac.resume(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function ready() {
+    if (muted) return null;
+    const ac = ensureCtx();
+    if (!ac || ac.state !== 'running') return null;
+    return ac;
+  }
+
+  function tone(freq0, freq1, dur, type, gainVal, delay = 0) {
+    const ac = ready();
+    if (!ac) return;
+    const t0 = ac.currentTime + delay;
+    const osc = ac.createOscillator();
+    const g = ac.createGain();
+    osc.type = type || 'triangle';
+    osc.frequency.setValueAtTime(Math.max(20, freq0), t0);
+    if (freq1 !== null && freq1 !== freq0) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, freq1), t0 + dur);
+    }
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(gainVal, t0 + Math.min(0.008, dur * 0.2));
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g);
+    g.connect(master);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.01);
+  }
+
+  function noise(dur, filterFreq, q, gainVal, delay = 0) {
+    const ac = ready();
+    if (!ac || !noiseBuf) return;
+    const t0 = ac.currentTime + delay;
+    const src = ac.createBufferSource();
+    src.buffer = noiseBuf;
+    const flt = ac.createBiquadFilter();
+    flt.type = 'bandpass';
+    flt.frequency.setValueAtTime(filterFreq, t0);
+    flt.Q.setValueAtTime(q, t0);
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(gainVal, t0 + Math.min(0.006, dur * 0.2));
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(flt);
+    flt.connect(g);
+    g.connect(master);
+    src.start(t0);
+    src.stop(t0 + dur + 0.02);
+  }
+
+  function setMuted(m) {
+    muted = !!m;
+    if (master && audioCtx) {
+      master.gain.setTargetAtTime(muted ? 0 : 0.6, audioCtx.currentTime, 0.015);
+    }
+    try { localStorage.setItem('rubix_muted', muted ? '1' : '0'); } catch (e) { /* ignore */ }
+  }
+
+  function toggleMute() {
+    record('toggleMute');
+    setMuted(!muted);
+    if (!muted) {
+      unlock();
+      tone(520, 740, 0.07, 'sine', 0.14);
+    }
+    return muted;
+  }
+
+  function uiClick() {
+    record('uiClick');
+    tone(660, 440, 0.045, 'square', 0.07);
+  }
+
+  function start() {
+    record('start');
+    tone(330, 330, 0.08, 'triangle', 0.16, 0.00);
+    tone(440, 440, 0.08, 'triangle', 0.16, 0.06);
+    tone(660, 880, 0.14, 'triangle', 0.18, 0.12);
+  }
+
+  function twistStart(axis, layer) {
+    record('twistStart');
+    const base = axis === 'x' ? 190 : axis === 'y' ? 230 : 270;
+    const shift = layer * 22;
+    noise(0.065, 1100 + shift * 8, 2.2, 0.18);
+    tone(base + shift, base + shift + 85, 0.075, 'triangle', 0.12);
+  }
+
+  function twistSnap(axis, layer) {
+    record('twistSnap');
+    const base = axis === 'x' ? 320 : axis === 'y' ? 370 : 420;
+    const shift = layer * 25;
+    noise(0.035, 2200 + shift * 10, 4.0, 0.16);
+    tone(base + shift, (base + shift) * 0.65, 0.055, 'sine', 0.14);
+  }
+
+  function solve(isRecord) {
+    record('solve');
+    const notes = isRecord
+      ? [523.25, 659.25, 783.99, 1046.5, 1318.5]
+      : [440, 554.37, 659.25, 880];
+    notes.forEach((f, i) => {
+      tone(f, f * 1.005, 0.24, 'triangle', 0.17, i * 0.075);
+    });
+    if (isRecord) {
+      tone(1567.98, 2093, 0.35, 'sine', 0.12, notes.length * 0.075);
+    }
+  }
+
+  function shuffle() {
+    record('shuffle');
+    for (let i = 0; i < 7; i++) {
+      const f = 900 + i * 190 + (i % 2) * 120;
+      noise(0.028, f, 3.5, 0.12, i * 0.04);
+      tone(220 + i * 38, 170 + i * 28, 0.035, 'triangle', 0.08, i * 0.04);
+    }
+  }
+
+  function resetView() {
+    record('resetView');
+    tone(520, 390, 0.09, 'sine', 0.13, 0);
+    tone(390, 620, 0.11, 'triangle', 0.11, 0.055);
+  }
+
+  function quit() {
+    record('quit');
+    tone(420, 220, 0.14, 'sawtooth', 0.09);
+  }
+
+  function sliderTick() {
+    const now = performance.now();
+    if (now - lastSliderTickAt < 55) return;
+    lastSliderTickAt = now;
+    record('sliderTick');
+    tone(980, 740, 0.028, 'square', 0.06);
+  }
+
+  return {
+    unlock,
+    toggleMute,
+    uiClick,
+    start,
+    twistStart,
+    twistSnap,
+    solve,
+    shuffle,
+    resetView,
+    quit,
+    sliderTick,
+    get state() { return audioCtx ? audioCtx.state : 'none'; },
+    get muted() { return muted; },
+    get eventCount() { return eventCount; },
+    get lastEvent() { return lastEvent; },
+    _log
+  };
+})();
+
 /* ---------------- game state ---------------- */
 let screen = 'title';          // 'title' | 'play' | 'end'
 const DEFAULT_VIEW_DEG = 35;
@@ -211,20 +433,25 @@ let endRecT = false, endRecM = false;
 
 let best = { time: null, moves: null };
 try {
-  const t = localStorage.getItem('rubix_best_time');
-  const m = localStorage.getItem('rubix_best_moves');
-  if (t !== null) best.time = +t;
-  if (m !== null) best.moves = +m;
+  const tRaw = localStorage.getItem('rubix_best_time');
+  const mRaw = localStorage.getItem('rubix_best_moves');
+  const t = tRaw !== null ? Number(tRaw) : NaN;
+  const m = mRaw !== null ? Number(mRaw) : NaN;
+  if (Number.isFinite(t) && t > 0) best.time = t;
+  if (Number.isFinite(m) && Number.isInteger(m) && m > 0) best.moves = m;
 } catch (e) { /* storage unavailable */ }
 function saveBest() {
   try {
-    localStorage.setItem('rubix_best_time', String(best.time));
-    localStorage.setItem('rubix_best_moves', String(best.moves));
+    if (best.time !== null && Number.isFinite(best.time) && best.time > 0) {
+      localStorage.setItem('rubix_best_time', String(best.time));
+    }
+    if (best.moves !== null && Number.isFinite(best.moves) && Number.isInteger(best.moves) && best.moves > 0) {
+      localStorage.setItem('rubix_best_moves', String(best.moves));
+    }
   } catch (e) { /* ignore */ }
 }
 
 function reshuffle() {
-  resetCube();
   const all = [];
   for (const ax of ['x', 'y', 'z']) {
     for (const l of [-1, 0, 1]) {
@@ -233,14 +460,20 @@ function reshuffle() {
       }
     }
   }
-  let prev = -1;
-  for (let i = 0; i < 28; i++) {
-    let j;
-    do { j = Math.floor(Math.random() * all.length); } while (j === prev);
-    prev = j;
-    applyMove(all[j][0], all[j][1], all[j][2]);
-  }
-  if (isSolved()) reshuffle();
+  do {
+    resetCube();
+    let prevAx = null, prevL = null;
+    for (let i = 0; i < 28; i++) {
+      let j, mv;
+      do {
+        j = Math.floor(Math.random() * all.length);
+        mv = all[j];
+      } while (mv[0] === prevAx && mv[1] === prevL);
+      prevAx = mv[0];
+      prevL = mv[1];
+      applyMove(mv[0], mv[1], mv[2]);
+    }
+  } while (isSolved());
   moves = 0;
   timerOn = false;
   startTime = 0;
@@ -256,6 +489,9 @@ function startGame() {
   yaw = DEFAULT_VIEW_RAD;
   pitch = DEFAULT_VIEW_RAD;
   screen = 'play';
+  clearDrags();
+  canvas.style.cursor = 'default';
+  SFX.start();
 }
 
 function doMove(axis, layer, dir = -1) {
@@ -263,23 +499,34 @@ function doMove(axis, layer, dir = -1) {
   if (!timerOn) { timerOn = true; startTime = performance.now(); }
   moves++;
   anim = { axis, layer, dir, start: performance.now(), dur: 170 };
+  SFX.twistStart(axis, layer);
 }
 
 function commitAnim(now) {
-  applyMove(anim.axis, anim.layer, anim.dir);
+  if (!anim) return;
+  const done = anim;
+  applyMove(done.axis, done.layer, done.dir);
   anim = null;
   if (screen === 'play' && isSolved()) {
     timerOn = false;
     elapsed = performance.now() - startTime;
     endRecT = (best.time === null || elapsed < best.time);
     endRecM = (best.moves === null || moves < best.moves);
-    if (endRecT) { best.time = elapsed; saveBest(); }
-    if (endRecM) { best.moves = moves; saveBest(); }
+    if (endRecT) best.time = elapsed;
+    if (endRecM) best.moves = moves;
+    if (endRecT || endRecM) saveBest();
+    pending = null;
+    clearDrags();
+    canvas.style.cursor = 'pointer';
     endReadyAt = performance.now() + 600;
     screen = 'end';
-  } else if (pending) {
-    const p = pending; pending = null;
-    doMove(p.axis, p.layer, p.dir);
+    SFX.solve(endRecT || endRecM);
+  } else {
+    SFX.twistSnap(done.axis, done.layer);
+    if (pending) {
+      const p = pending; pending = null;
+      doMove(p.axis, p.layer, p.dir);
+    }
   }
 }
 
@@ -291,9 +538,10 @@ const C = {
   hslide:  { rect: { x: 0, y: 0, w: 0, h: 0 }, type: 'hslide' },
   reset:   { rect: { x: 0, y: 0, w: 0, h: 0 }, type: 'reset',   label: 'RESET VIEW' },
   shuffle: { rect: { x: 0, y: 0, w: 0, h: 0 }, type: 'shuffle', label: 'SHUFFLE' },
-  quit:    { rect: { x: 0, y: 0, w: 0, h: 0 }, type: 'quit',    label: 'QUIT' }
+  quit:    { rect: { x: 0, y: 0, w: 0, h: 0 }, type: 'quit',    label: 'QUIT' },
+  mute:    { rect: { x: 0, y: 0, w: 0, h: 0 }, type: 'mute' }
 };
-const controlKeys = ['vslide', 'hslide', 'reset', 'shuffle', 'quit'];
+const controlKeys = ['vslide', 'hslide', 'reset', 'shuffle', 'quit', 'mute'];
 const actionKeys = ['reset', 'shuffle', 'quit'];
 
 const ccx = (c) => c.rect.x + c.rect.w / 2;
@@ -335,6 +583,8 @@ function computeLayout() {
   };
   if (portrait) layoutPortrait();
   else layoutLandscape();
+  const mw = Math.round(clamp(30 * L.u, 26, 38));
+  setRect(C.mute, VW - insets.r - 16 - mw, L.hudTop + L.hudH + 10, mw, mw);
 }
 
 /* --- portrait phones/tablets: HUD top, cube + vertical slider middle, horizontal slider + actions bottom --- */
@@ -462,10 +712,21 @@ const sliderDeg = (key) => ((key === 'hslide' ? yaw : pitch) * 180 / Math.PI + 3
 function activate(key) {
   if (key === 'reset') {
     yaw = DEFAULT_VIEW_RAD; pitch = DEFAULT_VIEW_RAD;
+    SFX.resetView();
   } else if (key === 'shuffle') {
     reshuffle();
+    SFX.shuffle();
   } else if (key === 'quit') {
+    anim = null;
+    pending = null;
+    timerOn = false;
+    clearDrags();
+    resetCube();
     screen = 'title';
+    canvas.style.cursor = 'pointer';
+    SFX.quit();
+  } else if (key === 'mute') {
+    SFX.toggleMute();
   }
 }
 
@@ -485,21 +746,19 @@ function getViewQuat(y = yaw, p = pitch) {
 }
 
 function projectPoint(p, cx, cy, scale, qView) {
-  const camD = 9;
   const pv = Q.rot(qView, p);
-  const s = camD / (camD - pv[2]);
+  const s = CAM_D / (CAM_D - pv[2]);
   return [cx + pv[0] * s * scale, cy - pv[1] * s * scale];
 }
 
 function drawCube(cx, cy, scale, viewYaw, viewPitch, now) {
   const qView = getViewQuat(viewYaw, viewPitch);
-  const camD = 9;
   const items = [];
 
   for (const c of cubies) {
     let px = c.x, py = c.y, pz = c.z, q = c.q;
     if (anim && c[anim.axis] === anim.layer) {
-      const k = Math.min(1, (now - anim.start) / anim.dur);
+      const k = clamp((now - anim.start) / anim.dur, 0, 1);
       const dir = anim.dir !== undefined ? anim.dir : -1;
       const a = dir * ease(k) * Math.PI / 2;
       const qa = anim.axis === 'x' ? Q.axisAngle(1, 0, 0, a)
@@ -512,13 +771,15 @@ function drawCube(cx, cy, scale, viewYaw, viewPitch, now) {
     for (const f of FACE_DEFS) {
       const n = Q.rot(q, f.n);
       const nv = Q.rot(qView, n);
-      if (nv[2] < 0) continue;             // backface cull
-      const ctr = Q.rot(qView, [px, py, pz]);
+      const fc = Q.rot(qView, [px + n[0] * 0.5, py + n[1] * 0.5, pz + n[2] * 0.5]);
+      if (nv[0] * (-fc[0]) + nv[1] * (-fc[1]) + nv[2] * (CAM_D - fc[2]) <= 0.001) continue;
+      const dz = CAM_D - fc[2];
+      const distSq = fc[0] * fc[0] + fc[1] * fc[1] + dz * dz;
       const verts = f.v.map((v) => {
         const l = Q.rot(q, v);
         return projectPoint([px + l[0], py + l[1], pz + l[2]], cx, cy, scale, qView);
       });
-      items.push({ z: ctr[2], verts, f, n, sticker: c.colors[f.c] || null });
+      items.push({ z: -distSq, verts, f, n, sticker: c.colors[f.c] || null });
     }
   }
   items.sort((a, b) => a.z - b.z);             // far -> near (camera at +z)
@@ -533,7 +794,6 @@ function drawCube(cx, cy, scale, viewYaw, viewPitch, now) {
       ];
       const sv = it.verts.map((v) => [c0[0] + (v[0] - c0[0]) * 0.82, c0[1] + (v[1] - c0[1]) * 0.82]);
       poly(sv, col);
-      poly(sv, col);                           // crisp sticker edge
     }
   }
 }
@@ -567,10 +827,13 @@ function hitTestCube(pt) {
   for (const c of cubies) {
     let px = c.x, py = c.y, pz = c.z, q = c.q;
     for (const f of FACE_DEFS) {
+      if (!c.colors[f.c]) continue;
       const n = Q.rot(q, f.n);
       const nv = Q.rot(qView, n);
-      if (nv[2] <= 0.001) continue; // backface cull
-      const ctr = Q.rot(qView, [px, py, pz]);
+      const fc = Q.rot(qView, [px + n[0] * 0.5, py + n[1] * 0.5, pz + n[2] * 0.5]);
+      if (nv[0] * (-fc[0]) + nv[1] * (-fc[1]) + nv[2] * (CAM_D - fc[2]) <= 0.001) continue;
+      const dz = CAM_D - fc[2];
+      const distSq = fc[0] * fc[0] + fc[1] * fc[1] + dz * dz;
       const verts = f.v.map((v) => {
         const l = Q.rot(q, v);
         return projectPoint([px + l[0], py + l[1], pz + l[2]], cx, cy, scale, qView);
@@ -580,7 +843,7 @@ function hitTestCube(pt) {
         f,
         normal: [Math.round(n[0]), Math.round(n[1]), Math.round(n[2])],
         verts,
-        z: ctr[2]
+        z: -distSq
       });
     }
   }
@@ -644,6 +907,57 @@ function roundRect(x, y, w, h, r) {
 function fitFont(text, w, h, max) {
   const f = Math.min(max, w / (0.62 * text.length), h * 0.5);
   return Math.max(9, Math.round(f));
+}
+
+function drawMuteButton() {
+  const { x, y, w, h } = C.mute.rect;
+  const muted = SFX.muted;
+  ctx.save();
+  ctx.shadowColor = muted ? RED : NEON;
+  ctx.shadowBlur = 5 * GLOW;
+  roundRect(x, y, w, h, Math.min(7, h * 0.22));
+  ctx.fillStyle = PANEL;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = muted ? RED : BLUE;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  const cx = x + w * 0.5;
+  const cy = y + h * 0.5;
+  const s = Math.min(w, h) * 0.24;
+  // Speaker cone
+  ctx.fillStyle = muted ? DIM : ICE;
+  ctx.beginPath();
+  ctx.moveTo(cx - s * 1.1, cy - s * 0.45);
+  ctx.lineTo(cx - s * 0.45, cy - s * 0.45);
+  ctx.lineTo(cx + s * 0.2, cy - s * 0.95);
+  ctx.lineTo(cx + s * 0.2, cy + s * 0.95);
+  ctx.lineTo(cx - s * 0.45, cy + s * 0.45);
+  ctx.lineTo(cx - s * 1.1, cy + s * 0.45);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.lineWidth = 2;
+  ctx.lineCap = 'round';
+  if (muted) {
+    ctx.strokeStyle = PINK;
+    ctx.beginPath();
+    ctx.moveTo(cx + s * 0.5, cy - s * 0.45);
+    ctx.lineTo(cx + s * 1.15, cy + s * 0.45);
+    ctx.moveTo(cx + s * 1.15, cy - s * 0.45);
+    ctx.lineTo(cx + s * 0.5, cy + s * 0.45);
+    ctx.stroke();
+  } else {
+    ctx.strokeStyle = NEON;
+    ctx.beginPath();
+    ctx.arc(cx + s * 0.25, cy, s * 0.55, -0.7, 0.7);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx + s * 0.25, cy, s * 0.95, -0.65, 0.65);
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 function drawActionButton(c, danger) {
@@ -772,7 +1086,7 @@ function drawBackground() {
 }
 
 function bestStr() {
-  return (best.time === null ? '--:--.-' : fmtTime(best.time)) + ' / ' +
+  return (best.time === null ? '--:--.--' : fmtTime(best.time)) + ' / ' +
          (best.moves === null ? '---' : best.moves) + ' mv';
 }
 
@@ -880,7 +1194,7 @@ function drawTitle(now) {
   ctx.fillStyle = ICE;
   ctx.font = 'bold ' + Math.round(clamp(m * 0.022, 10, 18)) + 'px monospace';
   ctx.fillText('A R C A D I C   C U B E   S O L V E R', cx, VH * 0.725, maxTextW);
-  if (best.time !== null) {
+  if (best.time !== null && best.moves !== null) {
     ctx.fillStyle = LIME;
     ctx.font = 'bold ' + Math.round(clamp(m * 0.02, 10, 16)) + 'px monospace';
     ctx.fillText('RECORD  ' + fmtTime(best.time) + '  ·  ' + best.moves + ' MOVES', cx, VH * 0.785, maxTextW);
@@ -890,6 +1204,7 @@ function drawTitle(now) {
   ctx.fillText('DRAG A CUBE FACE TO ROTATE ITS SLICE', cx, VH * 0.875, maxTextW);
   ctx.fillText('USE SLIDERS OR DRAG BACKGROUND TO ROTATE VIEW', cx, VH * 0.92, maxTextW);
   ctx.restore();
+  drawMuteButton();
 }
 
 function drawPlay(now) {
@@ -933,6 +1248,7 @@ function drawPlay(now) {
   for (const k of actionKeys) drawActionButton(C[k], k === 'quit');
   drawSlider('vslide');
   drawSlider('hslide');
+  drawMuteButton();
 }
 
 function drawEnd(now) {
@@ -976,73 +1292,129 @@ function drawEnd(now) {
     ctx.font = 'bold ' + Math.round(clamp(m * 0.028, 13, 20)) + 'px monospace';
     ctx.fillText(isCoarse ? 'TAP TO PLAY AGAIN' : 'CLICK OR TAP TO PLAY AGAIN', cx, VH * 0.845, maxTextW);
   }
-  ctx.fillStyle = DIM;
-  ctx.font = 'bold ' + Math.round(clamp(m * 0.018, 10, 14)) + 'px monospace';
-  ctx.fillText('BEST  ' + fmtTime(best.time) + '  ·  ' + best.moves + ' MOVES', cx, VH * 0.925, maxTextW);
+  if (best.time !== null && best.moves !== null) {
+    ctx.fillStyle = DIM;
+    ctx.font = 'bold ' + Math.round(clamp(m * 0.018, 10, 14)) + 'px monospace';
+    ctx.fillText('BEST  ' + fmtTime(best.time) + '  ·  ' + best.moves + ' MOVES', cx, VH * 0.925, maxTextW);
+  }
   ctx.restore();
+  drawMuteButton();
 }
 
 /* ---------------- input ---------------- */
 function toLogical(e) {
   const r = canvas.getBoundingClientRect();
+  const rw = r.width || VW || 1;
+  const rh = r.height || VH || 1;
   return [
-    (e.clientX - r.left) / r.width * VW,
-    (e.clientY - r.top) / r.height * VH
+    (e.clientX - r.left) / rw * VW,
+    (e.clientY - r.top) / rh * VH
   ];
 }
 function inRect(p, r, pad = L.touchPad) {
   return p[0] >= r.x - pad && p[0] <= r.x + r.w + pad &&
          p[1] >= r.y - pad && p[1] <= r.y + r.h + pad;
 }
+function rectDist(p, r) {
+  const dx = Math.max(r.x - p[0], 0, p[0] - (r.x + r.w));
+  const dy = Math.max(r.y - p[1], 0, p[1] - (r.y + r.h));
+  return Math.hypot(dx, dy);
+}
+function hitControl(p, keys) {
+  // Pass 1: exact visible bounds (pad = 0)
+  for (const k of keys) {
+    if (inRect(p, C[k].rect, 0)) return k;
+  }
+  // Pass 2: nearest control within L.touchPad
+  let bestKey = null;
+  let bestDist = L.touchPad;
+  for (const k of keys) {
+    const d = rectDist(p, C[k].rect);
+    if (d <= bestDist) {
+      bestDist = d;
+      bestKey = k;
+    }
+  }
+  return bestKey;
+}
 function applySliderAt(key, p) {
+  const prevDeg = sliderDeg(key);
   const r = C[key].rect;
   const pad = L.knob;
   let t;
   if (key === 'hslide') t = (p[0] - (r.x + pad)) / (r.w - 2 * pad);
   else t = (p[1] - (r.y + pad)) / (r.h - 2 * pad);
   t = Math.max(0, Math.min(1, t));
-  setSliderDeg(key, t * 359.999);
+  const nextDeg = t * 359.999;
+  setSliderDeg(key, nextDeg);
+  const prevBin = Math.floor(prevDeg / 90);
+  const nextBin = Math.floor(((nextDeg % 360) + 360) % 360 / 90);
+  if (prevBin !== nextBin) SFX.sliderTick();
 }
 
+let activePointerId = null;
 let dragKey = null;
 let cubeDrag = null;
 let viewDrag = null;
 
+function clearDrags() {
+  dragKey = null;
+  cubeDrag = null;
+  viewDrag = null;
+  activePointerId = null;
+}
+
 canvas.addEventListener('pointerdown', (e) => {
   e.preventDefault();
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  SFX.unlock();
   const now = performance.now();
-  if (screen === 'title') { startGame(); return; }
-  if (screen === 'end') { if (now >= endReadyAt) startGame(); return; }
-
-  // If a previous move is animating, commit it immediately so input is instantaneous
-  if (anim) commitAnim(now);
-
   const p = toLogical(e);
 
-  // 1. Sliders
-  for (const k of ['vslide', 'hslide']) {
-    if (inRect(p, C[k].rect, L.touchPad + 4)) {
-      applySliderAt(k, p);
-      dragKey = k;
-      if (canvas.setPointerCapture) {
-        try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
-      }
+  if (screen === 'title' || screen === 'end') {
+    if (hitControl(p, ['mute']) === 'mute') {
+      SFX.toggleMute();
       return;
     }
+    if (screen === 'title') { startGame(); return; }
+    if (now >= endReadyAt) startGame();
+    return;
   }
 
-  // 2. Action buttons
-  for (const k of actionKeys) {
-    if (inRect(p, C[k].rect)) {
-      activate(k);
-      return;
+  // Ignore secondary pointers while a drag is active
+  if (activePointerId !== null && e.pointerId !== activePointerId) return;
+
+  // 1. Two-pass control hit test (mute, sliders, action buttons) BEFORE committing anim
+  const ctrl = hitControl(p, ['mute', 'vslide', 'hslide', 'reset', 'shuffle', 'quit']);
+  if (ctrl === 'mute') {
+    SFX.toggleMute();
+    return;
+  }
+  if (ctrl === 'vslide' || ctrl === 'hslide') {
+    activePointerId = e.pointerId;
+    applySliderAt(ctrl, p);
+    dragKey = ctrl;
+    if (canvas.setPointerCapture) {
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
     }
+    return;
+  }
+  if (ctrl) {
+    activate(ctrl);
+    return;
+  }
+
+  // 2. Drain any active/queued animations safely before cube hit-test
+  while (anim) {
+    commitAnim(now);
+    if (screen !== 'play') return;
   }
 
   // 3. 3D Cube Hit-Test (Direct Slice Drag)
   const hit = hitTestCube(p);
   if (hit) {
     const { s0, tangents } = getFaceTangents(hit.cubie, hit.normal);
+    activePointerId = e.pointerId;
     cubeDrag = {
       pointerId: e.pointerId,
       start: p,
@@ -1059,6 +1431,7 @@ canvas.addEventListener('pointerdown', (e) => {
   }
 
   // 4. Background Drag (Camera View Orbit)
+  activePointerId = e.pointerId;
   viewDrag = {
     pointerId: e.pointerId,
     start: p,
@@ -1071,24 +1444,20 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 
 canvas.addEventListener('pointermove', (e) => {
+  if (screen !== 'play') { clearDrags(); canvas.style.cursor = 'pointer'; return; }
+  if (activePointerId !== null && e.pointerId !== activePointerId) return;
   const p = toLogical(e);
 
   // Dynamic cursor style when hovering on play screen
-  if (!dragKey && !cubeDrag && !viewDrag && screen === 'play') {
-    let overInteractive = false;
-    for (const k of controlKeys) {
-      if (inRect(p, C[k].rect, isSlideKey(k) ? L.touchPad + 4 : L.touchPad)) {
-        overInteractive = true;
-        break;
-      }
-    }
-    if (overInteractive) {
+  if (!dragKey && !cubeDrag && !viewDrag) {
+    if (hitControl(p, controlKeys)) {
       canvas.style.cursor = 'pointer';
     } else if (hitTestCube(p)) {
       canvas.style.cursor = 'grab';
     } else {
       canvas.style.cursor = 'default';
     }
+    return;
   }
 
   if (dragKey) {
@@ -1158,28 +1527,55 @@ canvas.addEventListener('pointermove', (e) => {
 });
 
 function endPointerDrag(e) {
-  dragKey = null;
-  cubeDrag = null;
-  viewDrag = null;
-  if (canvas.releasePointerCapture && e && e.pointerId) {
+  if (activePointerId !== null && e && e.pointerId != null && e.pointerId !== activePointerId) return;
+  if (canvas.releasePointerCapture && e && e.pointerId != null) {
     try { canvas.releasePointerCapture(e.pointerId); } catch (err) {}
   }
+  clearDrags();
+  canvas.style.cursor = screen === 'play' ? 'default' : 'pointer';
 }
 canvas.addEventListener('pointerup', endPointerDrag);
 canvas.addEventListener('pointercancel', endPointerDrag);
-window.addEventListener('blur', () => { dragKey = null; cubeDrag = null; viewDrag = null; });
+window.addEventListener('blur', clearDrags);
+window.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+  const k = e.key;
+  if (k === 'm' || k === 'M') {
+    SFX.unlock();
+    SFX.toggleMute();
+  } else if (k === 'Enter' || k === ' ') {
+    if (screen === 'title') {
+      e.preventDefault();
+      SFX.unlock();
+      startGame();
+    } else if (screen === 'end' && performance.now() >= endReadyAt) {
+      e.preventDefault();
+      SFX.unlock();
+      startGame();
+    }
+  } else if ((k === 'r' || k === 'R') && screen === 'play') {
+    SFX.unlock();
+    activate('reset');
+  } else if (k === 'Escape' && screen === 'play') {
+    SFX.unlock();
+    activate('quit');
+  }
+});
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 /* block browser zoom gestures so play feels native */
 document.addEventListener('dblclick', (e) => e.preventDefault());
 document.addEventListener('gesturestart', (e) => e.preventDefault());
 
 /* ---------------- main loop ---------------- */
-function frame(now) {
+function render(now) {
   if (anim && now - anim.start >= anim.dur) commitAnim(now);
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   if (screen === 'title') drawTitle(now);
   else if (screen === 'play') drawPlay(now);
   else drawEnd(now);
+}
+function frame(now) {
+  render(now);
   requestAnimationFrame(frame);
 }
 resetCube();
@@ -1189,7 +1585,18 @@ frame(performance.now());            // draws immediately, then chains rAF
 /* test hook (harmless in normal browser use) */
 if (typeof window !== 'undefined' && window.__RUBIX_TEST__) {
   window.__rubix = {
-    state: () => ({ VW, VH, portrait, insets, L, C, controlKeys, screen, anim, pending, moves, yaw, pitch, cubeDrag, viewDrag }),
+    state: () => ({
+      VW, VH, portrait, insets, L, C, controlKeys, screen, anim, pending,
+      moves, timerOn, elapsed, endReadyAt, endRecT, endRecM, best,
+      yaw, pitch, cubeDrag, viewDrag, activePointerId,
+      sfx: {
+        state: SFX.state,
+        muted: SFX.muted,
+        eventCount: SFX.eventCount,
+        lastEvent: SFX.lastEvent,
+        _log: SFX._log
+      }
+    }),
     setScreen: (s) => { screen = s; },
     startGame,
     activate,
@@ -1197,16 +1604,21 @@ if (typeof window !== 'undefined' && window.__RUBIX_TEST__) {
     sliderDeg,
     DEFAULT_VIEW_DEG,
     DEFAULT_VIEW_RAD,
-    draw: () => frame(performance.now()),
+    draw: () => render(performance.now()),
     cubies,
+    resetCube,
+    reshuffle,
     doMove,
+    commitAnim: () => commitAnim(performance.now()),
     applyMove,
     isSolved,
     hitTestCube,
     getFaceTangents,
     projectPoint,
     getViewQuat,
-    pointInPoly
+    pointInPoly,
+    hitControl,
+    SFX
   };
 }
 
