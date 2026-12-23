@@ -3,7 +3,7 @@
  *  R U B I X
  *  Arcade cyberpunk Rubik's cube solver.
  *  HTML5 canvas + vanilla JS. No external libraries.
- *  Colors: Arne16 palette ONLY.
+ *  Colors: Resurrect 64 palette ONLY.
  *
  *  Responsive graphics:
  *   - canvas fills the whole viewport in any orientation
@@ -13,29 +13,24 @@
  *   - safe-area (notch / home-bar) aware placement
  * ============================================================ */
 
-/* ---------------- Arne16 palette ---------------- */
-const ARNE = ['#000000', '#9D9D9D', '#FFFFFF', '#BE2633', '#E06F8B',
-              '#493C2B', '#A46422', '#EB8931', '#F7E26B', '#2F484E',
-              '#44891A', '#A3CE27', '#1B2632', '#005784', '#31A2F2', '#B2DCEF'];
+/* ---------------- Resurrect 64 palette (strict) ---------------- */
+const BG       = '#2e222f';
+const PANEL    = '#3e3546';
+const PANEL_HI = '#625565';
+const DIM      = '#9babb2';
+const WHITE    = '#ffffff';
+const RED      = '#e83b3b';
+const PINK     = '#ed8099';
+const ORANGE   = '#fb6b1d';
+const GOLD     = '#f9c22b';
+const TEAL     = '#0b8a8f';
+const GRN      = '#1ebc73';
+const LIME     = '#91db69';
+const BLUE     = '#4d65b4';
+const NEON     = '#4d9be6';
+const ICE      = '#8fd3ff';
 
-const BG     = '#000000';
-const DIM    = '#9D9D9D';
-const WHITE  = '#FFFFFF';
-const RED    = '#BE2633';
-const PINK   = '#E06F8B';
-const COAL   = '#493C2B';
-const BROWN  = '#A46422';
-const ORANGE = '#EB8931';
-const GOLD   = '#F7E26B';
-const TEAL   = '#2F484E';
-const GRN    = '#44891A';
-const LIME   = '#A3CE27';
-const PANEL  = '#1B2632';
-const BLUE   = '#005784';
-const NEON   = '#31A2F2';
-const ICE    = '#B2DCEF';
-
-/* Cube face colors */
+/* Canonical cube face colors */
 const FACE_COLORS = {
   '+x': RED,    // right
   '-x': ORANGE, // left
@@ -43,6 +38,16 @@ const FACE_COLORS = {
   '-y': GOLD,   // bottom
   '+z': NEON,   // front
   '-z': GRN     // back
+};
+
+/* Directional 3D shading ramps strictly from Resurrect 64 */
+const FACE_RAMPS = {
+  [RED]:    { dark: '#b33831', base: '#e83b3b', bevel: '#f68181' },
+  [ORANGE]: { dark: '#cd683d', base: '#fb6b1d', bevel: '#fbb954' },
+  [WHITE]:  { dark: '#c7dcd0', base: '#ffffff', bevel: '#ffffff' },
+  [GOLD]:   { dark: '#f9c22b', base: '#fbff86', bevel: '#ffffff' },
+  [NEON]:   { dark: '#4d65b4', base: '#4d9be6', bevel: '#8fd3ff' },
+  [GRN]:    { dark: '#239063', base: '#1ebc73', bevel: '#91db69' }
 };
 
 /* ---------------- constants ---------------- */
@@ -751,6 +756,8 @@ function projectPoint(p, cx, cy, scale, qView) {
   return [cx + pv[0] * s * scale, cy - pv[1] * s * scale];
 }
 
+const LIGHT_DIR = norm([-0.38, 0.55, 0.74]);
+
 function drawCube(cx, cy, scale, viewYaw, viewPitch, now) {
   const qView = getViewQuat(viewYaw, viewPitch);
   const items = [];
@@ -775,25 +782,42 @@ function drawCube(cx, cy, scale, viewYaw, viewPitch, now) {
       if (nv[0] * (-fc[0]) + nv[1] * (-fc[1]) + nv[2] * (CAM_D - fc[2]) <= 0.001) continue;
       const dz = CAM_D - fc[2];
       const distSq = fc[0] * fc[0] + fc[1] * fc[1] + dz * dz;
+      const ndotl = nv[0] * LIGHT_DIR[0] + nv[1] * LIGHT_DIR[1] + nv[2] * LIGHT_DIR[2];
       const verts = f.v.map((v) => {
         const l = Q.rot(q, v);
         return projectPoint([px + l[0], py + l[1], pz + l[2]], cx, cy, scale, qView);
       });
-      items.push({ z: -distSq, verts, f, n, sticker: c.colors[f.c] || null });
+      items.push({ z: -distSq, verts, f, n, ndotl, sticker: c.colors[f.c] || null });
     }
   }
   items.sort((a, b) => a.z - b.z);             // far -> near (camera at +z)
 
   for (const it of items) {
-    poly(it.verts, PANEL);                     // cubie body
+    // Cubie body shaded cleanly with Resurrect 64 charcoal-plum
+    poly(it.verts, it.ndotl >= 0.25 ? PANEL : BG);
+    ctx.strokeStyle = BG;
+    ctx.lineWidth = 1;
+    ctx.stroke();
     if (it.sticker) {
-      const col = it.sticker;
+      const ramp = FACE_RAMPS[it.sticker] || { dark: it.sticker, base: it.sticker, bevel: WHITE };
       const c0 = [
         (it.verts[0][0] + it.verts[1][0] + it.verts[2][0] + it.verts[3][0]) / 4,
         (it.verts[0][1] + it.verts[1][1] + it.verts[2][1] + it.verts[3][1]) / 4
       ];
-      const sv = it.verts.map((v) => [c0[0] + (v[0] - c0[0]) * 0.82, c0[1] + (v[1] - c0[1]) * 0.82]);
-      poly(sv, col);
+      const outerSv = it.verts.map((v) => [c0[0] + (v[0] - c0[0]) * 0.84, c0[1] + (v[1] - c0[1]) * 0.84]);
+      const innerSv = it.verts.map((v) => [c0[0] + (v[0] - c0[0]) * 0.72, c0[1] + (v[1] - c0[1]) * 0.72]);
+      const isLit = it.ndotl >= 0.35;
+      poly(outerSv, isLit ? ramp.bevel : ramp.dark);
+      poly(innerSv, isLit ? ramp.base : ramp.dark);
+      if (isLit) {
+        // Subtle specular top facet glint
+        ctx.strokeStyle = ramp.bevel;
+        ctx.lineWidth = Math.max(1, scale * 0.025);
+        ctx.beginPath();
+        ctx.moveTo(outerSv[0][0], outerSv[0][1]);
+        ctx.lineTo(outerSv[1][0], outerSv[1][1]);
+        ctx.stroke();
+      }
     }
   }
 }
@@ -1083,6 +1107,16 @@ function drawBackground() {
   ctx.strokeStyle = NEON;
   ctx.lineWidth = 1;
   ctx.strokeRect(fx + 6, fy + 6, fw - 12, fh - 12);
+  // Crisp corner brackets
+  const cLen = Math.round(clamp(Math.min(fw, fh) * 0.04, 14, 28));
+  ctx.strokeStyle = ICE;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(fx, fy + cLen); ctx.lineTo(fx, fy); ctx.lineTo(fx + cLen, fy);
+  ctx.moveTo(fx + fw - cLen, fy); ctx.lineTo(fx + fw, fy); ctx.lineTo(fx + fw, fy + cLen);
+  ctx.moveTo(fx, fy + fh - cLen); ctx.lineTo(fx, fy + fh); ctx.lineTo(fx + cLen, fy + fh);
+  ctx.moveTo(fx + fw - cLen, fy + fh); ctx.lineTo(fx + fw, fy + fh); ctx.lineTo(fx + fw, fy + fh - cLen);
+  ctx.stroke();
 }
 
 function bestStr() {
