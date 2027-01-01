@@ -61,47 +61,88 @@ const isTouch = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
 const GLOW = isCoarse ? 0.5 : 1;
 
 /* ---------------- canvas / scaling ---------------- */
+const MAX_DPR = 2;
 const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+const ctx = canvas.getContext('2d', { alpha: false });
 let VW = 0, VH = 0, DPR = 1;          // viewport in CSS px + backing scale
 let portrait = false;
 let insets = { l: 0, r: 0, t: 0, b: 0 }; // safe-area insets (notch etc.)
 let lastOrientation = null;
+let canvasRect = { left: 0, top: 0, width: 1, height: 1 };
+let lastCursor = '';
 
-/* read CSS env(safe-area-inset-*) values via hidden probe elements */
+function setCursor(val) {
+  if (val !== lastCursor) {
+    lastCursor = val;
+    canvas.style.cursor = val;
+  }
+}
+
+function updateCanvasRect() {
+  const r = canvas.getBoundingClientRect();
+  canvasRect = { left: r.left, top: r.top, width: r.width || VW || 1, height: r.height || VH || 1 };
+}
+
+/* read CSS env(safe-area-inset-*) values via batched hidden probe elements (1 layout pass) */
 function readInsets() {
   try {
-    const measure = (side, horiz) => {
+    const sides = [
+      ['l', 'left', true],
+      ['r', 'right', true],
+      ['t', 'top', false],
+      ['b', 'bottom', false]
+    ];
+    const probes = sides.map(([, side, horiz]) => {
       const d = document.createElement('div');
       d.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;margin:0;padding:0;';
       d.style[horiz ? 'width' : 'height'] = 'env(safe-area-inset-' + side + ')';
       document.body.appendChild(d);
-      const v = horiz ? d.offsetWidth : d.offsetHeight;
-      document.body.removeChild(d);
-      return clamp(v || 0, 0, 80);
-    };
-    insets.l = measure('left', true);
-    insets.r = measure('right', true);
-    insets.t = measure('top', false);
-    insets.b = measure('bottom', false);
+      return d;
+    });
+    for (let i = 0; i < sides.length; i++) {
+      const [key, , horiz] = sides[i];
+      const v = horiz ? probes[i].offsetWidth : probes[i].offsetHeight;
+      insets[key] = clamp(v || 0, 0, 80);
+    }
+    for (let i = 0; i < probes.length; i++) {
+      document.body.removeChild(probes[i]);
+    }
   } catch (e) { insets = { l: 0, r: 0, t: 0, b: 0 }; }
 }
 
+function invalidateCaches() {
+  bgSig = '';
+  knobSig = '';
+  playChromeSig = '';
+  titleStaticSig = '';
+  endStaticSig = '';
+  cubeCacheSig = '';
+}
+
 function resize() {
-  clearDrags();
   const vv = window.visualViewport;
   const w = vv ? vv.width : window.innerWidth;
   const h = vv ? vv.height : window.innerHeight;
-  VW = Math.max(200, Math.round(w));
-  VH = Math.max(200, Math.round(h));
-  DPR = Math.min(window.devicePixelRatio || 1, 3);
+  const vw = Math.max(200, Math.round(w));
+  const vh = Math.max(200, Math.round(h));
+  const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+  const o = vh > vw ? 'portrait' : 'landscape';
+  if (vw === VW && vh === VH && dpr === DPR && o === lastOrientation) {
+    updateCanvasRect();
+    return;
+  }
+  clearDrags();
+  VW = vw;
+  VH = vh;
+  DPR = dpr;
   canvas.style.width = VW + 'px';
   canvas.style.height = VH + 'px';
   canvas.width = Math.round(VW * DPR);
   canvas.height = Math.round(VH * DPR);
-  const o = VH > VW ? 'portrait' : 'landscape';
   if (o !== lastOrientation) { readInsets(); lastOrientation = o; }
   computeLayout();
+  updateCanvasRect();
+  invalidateCaches();
 }
 window.addEventListener('resize', resize);
 window.addEventListener('orientationchange', () => setTimeout(resize, 80));
@@ -149,7 +190,17 @@ const norm = (v) => {
 };
 
 /* ---------------- cube state ---------------- */
-const cubies = []; // {x,y,z,q,colors}
+const cubies = []; // {x,y,z,q,colors,extFaces,worldFaces}
+let cubeVersion = 0;
+
+function updateCubieWorldFaces(c) {
+  const wf = c.worldFaces || (c.worldFaces = {});
+  for (let i = 0; i < FACE_DEFS.length; i++) {
+    const f = FACE_DEFS[i];
+    const n = Q.rot(c.q, f.n);
+    wf[axisKey(n)] = f;
+  }
+}
 
 function resetCube() {
   cubies.length = 0;
@@ -163,8 +214,12 @@ function resetCube() {
         if (y === -1) colors['-y'] = FACE_COLORS['-y'];
         if (z === 1) colors['+z'] = FACE_COLORS['+z'];
         if (z === -1) colors['-z'] = FACE_COLORS['-z'];
-        cubies.push({ x, y, z, q: [1, 0, 0, 0], colors });
+        const extFaces = FACE_DEFS.filter((f) => !!colors[f.c]);
+        const c = { x, y, z, q: [1, 0, 0, 0], colors, extFaces, worldFaces: {} };
+        updateCubieWorldFaces(c);
+        cubies.push(c);
       }
+  cubeVersion++;
 }
 
 /* 90° slice moves around axes X, Y, and Z.
@@ -183,7 +238,9 @@ function applyMove(axis, layer, dir = -1) { // commit instantly
     c.q = Q.norm(Q.mul(qa, c.q));
     const p = Q.rot(qa, [c.x, c.y, c.z]);
     c.x = Math.round(p[0]); c.y = Math.round(p[1]); c.z = Math.round(p[2]);
+    updateCubieWorldFaces(c);
   }
+  cubeVersion++;
 }
 
 function axisKey(v) { // dominant axis -> '+x' style key
@@ -292,6 +349,7 @@ const SFX = (() => {
     g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
     osc.connect(g);
     g.connect(master);
+    osc.onended = () => { osc.disconnect(); g.disconnect(); };
     osc.start(t0);
     osc.stop(t0 + dur + 0.01);
   }
@@ -313,6 +371,7 @@ const SFX = (() => {
     src.connect(flt);
     flt.connect(g);
     g.connect(master);
+    src.onended = () => { src.disconnect(); flt.disconnect(); g.disconnect(); };
     src.start(t0);
     src.stop(t0 + dur + 0.02);
   }
@@ -495,7 +554,7 @@ function startGame() {
   pitch = DEFAULT_VIEW_RAD;
   screen = 'play';
   clearDrags();
-  canvas.style.cursor = 'default';
+  setCursor('default');
   SFX.start();
 }
 
@@ -522,7 +581,7 @@ function commitAnim(now) {
     if (endRecT || endRecM) saveBest();
     pending = null;
     clearDrags();
-    canvas.style.cursor = 'pointer';
+    setCursor('pointer');
     endReadyAt = performance.now() + 600;
     screen = 'end';
     SFX.solve(endRecT || endRecM);
@@ -728,7 +787,7 @@ function activate(key) {
     clearDrags();
     resetCube();
     screen = 'title';
-    canvas.style.cursor = 'pointer';
+    setCursor('pointer');
     SFX.quit();
   } else if (key === 'mute') {
     SFX.toggleMute();
@@ -757,66 +816,274 @@ function projectPoint(p, cx, cy, scale, qView) {
 }
 
 const LIGHT_DIR = norm([-0.38, 0.55, 0.74]);
+const LIGHT_X = LIGHT_DIR[0], LIGHT_Y = LIGHT_DIR[1], LIGHT_Z = LIGHT_DIR[2];
 
-function drawCube(cx, cy, scale, viewYaw, viewPitch, now) {
+/* Pre-allocated pool for zero-allocation 3D cube rendering */
+const FACE_POOL = [];
+for (let i = 0; i < 90; i++) {
+  FACE_POOL.push({ z: 0, x0: 0, y0: 0, x1: 0, y1: 0, x2: 0, y2: 0, x3: 0, y3: 0, ndotl: 0, sticker: null });
+}
+const visibleFaces = new Array(90);
+
+/* ---------------- offscreen layer & sprite caches ---------------- */
+function makeCacheCanvas(w, h, dpr) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w * dpr));
+  c.height = Math.max(1, Math.round(h * dpr));
+  return c;
+}
+
+let bgCache = null, bgSig = '';
+let knobSprite = null, knobSig = '', knobPad = 0;
+let playChromeCache = null, playChromeSig = '';
+let titleStaticCache = null, titleStaticSig = '';
+let endStaticCache = null, endStaticSig = '';
+let cubeCache = null, cubeCacheCtx = null, cubeCacheSig = '';
+let cubeCacheBx = 0, cubeCacheBy = 0, cubeCacheBw = 0, cubeCacheBh = 0;
+
+function getBgSig() {
+  return `${VW}|${VH}|${DPR}|${insets.l}|${insets.r}|${insets.t}|${insets.b}`;
+}
+
+function ensureBgCache() {
+  const sig = getBgSig();
+  if (bgCache && bgSig === sig) return bgCache;
+  bgCache = makeCacheCanvas(VW, VH, DPR);
+  const bctx = bgCache.getContext('2d', { alpha: false });
+  bctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawBackgroundTo(bctx);
+  bgSig = sig;
+  return bgCache;
+}
+
+function ensureKnobSprite() {
+  const sig = `${DPR}|${L.knob}|${GLOW}`;
+  if (knobSprite && knobSig === sig) return knobSprite;
+  knobPad = Math.ceil(12 * GLOW) + 6;
+  const size = 2 * (L.knob + knobPad);
+  knobSprite = makeCacheCanvas(size, size, DPR);
+  const kctx = knobSprite.getContext('2d');
+  kctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const center = L.knob + knobPad;
+  kctx.shadowColor = NEON;
+  kctx.shadowBlur = 8 * GLOW;
+  kctx.beginPath();
+  kctx.arc(center, center, L.knob, 0, Math.PI * 2);
+  kctx.fillStyle = NEON;
+  kctx.fill();
+  kctx.shadowBlur = 0;
+  kctx.strokeStyle = ICE;
+  kctx.lineWidth = 2;
+  kctx.stroke();
+  knobSig = sig;
+  return knobSprite;
+}
+
+function drawCube(cx, cy, scale, viewYaw, viewPitch, now, targetCtx = ctx) {
   const qView = getViewQuat(viewYaw, viewPitch);
-  const items = [];
+  const vw = qView[0], vx = qView[1], vy = qView[2], vz = qView[3];
+  const vxx = vx * vx, vyy = vy * vy, vzz = vz * vz;
+  const vxy = vx * vy, vxz = vx * vz, vyz = vy * vz;
+  const vwx = vw * vx, vwy = vw * vy, vwz = vw * vz;
+  const v00 = 1 - 2 * (vyy + vzz), v01 = 2 * (vxy - vwz), v02 = 2 * (vxz + vwy);
+  const v10 = 2 * (vxy + vwz), v11 = 1 - 2 * (vxx + vzz), v12 = 2 * (vyz - vwx);
+  const v20 = 2 * (vxz - vwy), v21 = 2 * (vyz + vwx), v22 = 1 - 2 * (vxx + vyy);
 
-  for (const c of cubies) {
-    let px = c.x, py = c.y, pz = c.z, q = c.q;
-    if (anim && c[anim.axis] === anim.layer) {
-      const k = clamp((now - anim.start) / anim.dur, 0, 1);
-      const dir = anim.dir !== undefined ? anim.dir : -1;
-      const a = dir * ease(k) * Math.PI / 2;
-      const qa = anim.axis === 'x' ? Q.axisAngle(1, 0, 0, a)
-               : anim.axis === 'y' ? Q.axisAngle(0, 1, 0, a)
-               : Q.axisAngle(0, 0, 1, a);
-      const p = Q.rot(qa, [c.x, c.y, c.z]);
-      px = p[0]; py = p[1]; pz = p[2];
-      q = Q.mul(qa, c.q);
-    }
-    for (const f of FACE_DEFS) {
-      const n = Q.rot(q, f.n);
-      const nv = Q.rot(qView, n);
-      const fc = Q.rot(qView, [px + n[0] * 0.5, py + n[1] * 0.5, pz + n[2] * 0.5]);
-      if (nv[0] * (-fc[0]) + nv[1] * (-fc[1]) + nv[2] * (CAM_D - fc[2]) <= 0.001) continue;
-      const dz = CAM_D - fc[2];
-      const distSq = fc[0] * fc[0] + fc[1] * fc[1] + dz * dz;
-      const ndotl = nv[0] * LIGHT_DIR[0] + nv[1] * LIGHT_DIR[1] + nv[2] * LIGHT_DIR[2];
-      const verts = f.v.map((v) => {
-        const l = Q.rot(q, v);
-        return projectPoint([px + l[0], py + l[1], pz + l[2]], cx, cy, scale, qView);
-      });
-      items.push({ z: -distSq, verts, f, n, ndotl, sticker: c.colors[f.c] || null });
-    }
+  let animAxis = null, animLayer = 0, animPosKey = null, animNegKey = null;
+  let aw = 1, ax = 0, ay = 0, az = 0;
+  if (anim) {
+    animAxis = anim.axis;
+    animLayer = anim.layer;
+    animPosKey = '+' + animAxis;
+    animNegKey = '-' + animAxis;
+    const elapsedAnim = Math.max(0, now - anim.start);
+    const k = elapsedAnim >= anim.dur ? 1 : elapsedAnim / anim.dur;
+    const dir = anim.dir !== undefined ? anim.dir : -1;
+    const a = dir * ease(k) * Math.PI / 2;
+    const half = a * 0.5;
+    const s = Math.sin(half);
+    aw = Math.cos(half);
+    if (animAxis === 'x') ax = s;
+    else if (animAxis === 'y') ay = s;
+    else az = s;
   }
-  items.sort((a, b) => a.z - b.z);             // far -> near (camera at +z)
 
-  for (const it of items) {
-    // Cubie body shaded cleanly with Resurrect 64 charcoal-plum
-    poly(it.verts, it.ndotl >= 0.25 ? PANEL : BG);
-    ctx.strokeStyle = BG;
-    ctx.lineWidth = 1;
-    ctx.stroke();
+  let count = 0;
+  const projectFace = (f, c, cxv, cyv, czv, m00, m01, m02, m10, m11, m12, m20, m21, m22) => {
+    const fn = f.n;
+    const fnx = fn[0], fny = fn[1], fnz = fn[2];
+    const nvx = m00 * fnx + m01 * fny + m02 * fnz;
+    const nvy = m10 * fnx + m11 * fny + m12 * fnz;
+    const nvz = m20 * fnx + m21 * fny + m22 * fnz;
+    const fcx = cxv + nvx * 0.5;
+    const fcy = cyv + nvy * 0.5;
+    const fcz = czv + nvz * 0.5;
+    const dz = CAM_D - fcz;
+    if (nvx * (-fcx) + nvy * (-fcy) + nvz * dz <= 0.001) return;
+
+    const it = FACE_POOL[count];
+    it.z = -(fcx * fcx + fcy * fcy + dz * dz);
+    it.ndotl = nvx * LIGHT_X + nvy * LIGHT_Y + nvz * LIGHT_Z;
+    it.sticker = c.colors[f.c] || null;
+
+    const fv = f.v;
+    let lv, lx, ly, lz, pvx, pvy, pvz, s;
+    lv = fv[0]; lx = lv[0]; ly = lv[1]; lz = lv[2];
+    pvx = cxv + m00 * lx + m01 * ly + m02 * lz;
+    pvy = cyv + m10 * lx + m11 * ly + m12 * lz;
+    pvz = czv + m20 * lx + m21 * ly + m22 * lz;
+    s = (CAM_D / (CAM_D - pvz)) * scale;
+    it.x0 = cx + pvx * s; it.y0 = cy - pvy * s;
+
+    lv = fv[1]; lx = lv[0]; ly = lv[1]; lz = lv[2];
+    pvx = cxv + m00 * lx + m01 * ly + m02 * lz;
+    pvy = cyv + m10 * lx + m11 * ly + m12 * lz;
+    pvz = czv + m20 * lx + m21 * ly + m22 * lz;
+    s = (CAM_D / (CAM_D - pvz)) * scale;
+    it.x1 = cx + pvx * s; it.y1 = cy - pvy * s;
+
+    lv = fv[2]; lx = lv[0]; ly = lv[1]; lz = lv[2];
+    pvx = cxv + m00 * lx + m01 * ly + m02 * lz;
+    pvy = cyv + m10 * lx + m11 * ly + m12 * lz;
+    pvz = czv + m20 * lx + m21 * ly + m22 * lz;
+    s = (CAM_D / (CAM_D - pvz)) * scale;
+    it.x2 = cx + pvx * s; it.y2 = cy - pvy * s;
+
+    lv = fv[3]; lx = lv[0]; ly = lv[1]; lz = lv[2];
+    pvx = cxv + m00 * lx + m01 * ly + m02 * lz;
+    pvy = cyv + m10 * lx + m11 * ly + m12 * lz;
+    pvz = czv + m20 * lx + m21 * ly + m22 * lz;
+    s = (CAM_D / (CAM_D - pvz)) * scale;
+    it.x3 = cx + pvx * s; it.y3 = cy - pvy * s;
+
+    visibleFaces[count++] = it;
+  };
+
+  for (let ci = 0; ci < cubies.length; ci++) {
+    const c = cubies[ci];
+    const ext = c.extFaces;
+    let cutA = null, cutB = null;
+    if (animAxis !== null) {
+      const cv = c[animAxis];
+      if (cv === animLayer) {
+        if (animLayer < 1) cutA = c.worldFaces[animPosKey];
+        if (animLayer > -1) cutB = c.worldFaces[animNegKey];
+      } else if (cv === animLayer + 1) {
+        cutA = c.worldFaces[animNegKey];
+      } else if (cv === animLayer - 1) {
+        cutA = c.worldFaces[animPosKey];
+      }
+    }
+    if (ext.length === 0 && !cutA && !cutB) continue;
+
+    let px = c.x, py = c.y, pz = c.z;
+    let qw = c.q[0], qx = c.q[1], qy = c.q[2], qz = c.q[3];
+    if (animAxis !== null && c[animAxis] === animLayer) {
+      // Rotate cubie position by qa
+      const tx = 2 * (ay * pz - az * py);
+      const ty = 2 * (az * px - ax * pz);
+      const tz = 2 * (ax * py - ay * px);
+      px = px + aw * tx + (ay * tz - az * ty);
+      py = py + aw * ty + (az * tx - ax * tz);
+      pz = pz + aw * tz + (ax * ty - ay * tx);
+      // q = qa * c.q
+      const nqw = aw * qw - ax * qx - ay * qy - az * qz;
+      const nqx = aw * qx + ax * qw + ay * qz - az * qy;
+      const nqy = aw * qy - ax * qz + ay * qw + az * qx;
+      const nqz = aw * qz + ax * qy - ay * qx + az * qw;
+      qw = nqw; qx = nqx; qy = nqy; qz = nqz;
+    }
+
+    const cxv = v00 * px + v01 * py + v02 * pz;
+    const cyv = v10 * px + v11 * py + v12 * pz;
+    const czv = v20 * px + v21 * py + v22 * pz;
+
+    // Combined quaternion qTotal = qView * q
+    const tw = vw * qw - vx * qx - vy * qy - vz * qz;
+    const tqx = vw * qx + vx * qw + vy * qz - vz * qy;
+    const tqy = vw * qy - vx * qz + vy * qw + vz * qx;
+    const tqz = vw * qz + vx * qy - vy * qx + vz * qw;
+    const xx = tqx * tqx, yy = tqy * tqy, zz = tqz * tqz;
+    const xy = tqx * tqy, xz = tqx * tqz, yz = tqy * tqz;
+    const wx = tw * tqx, wy = tw * tqy, wz = tw * tqz;
+    const m00 = 1 - 2 * (yy + zz), m01 = 2 * (xy - wz), m02 = 2 * (xz + wy);
+    const m10 = 2 * (xy + wz), m11 = 1 - 2 * (xx + zz), m12 = 2 * (yz - wx);
+    const m20 = 2 * (xz - wy), m21 = 2 * (yz + wx), m22 = 1 - 2 * (xx + yy);
+
+    for (let fi = 0; fi < ext.length; fi++) {
+      projectFace(ext[fi], c, cxv, cyv, czv, m00, m01, m02, m10, m11, m12, m20, m21, m22);
+    }
+    if (cutA) projectFace(cutA, c, cxv, cyv, czv, m00, m01, m02, m10, m11, m12, m20, m21, m22);
+    if (cutB) projectFace(cutB, c, cxv, cyv, czv, m00, m01, m02, m10, m11, m12, m20, m21, m22);
+  }
+
+  // In-place insertion sort far -> near (camera at +z)
+  for (let i = 1; i < count; i++) {
+    const cur = visibleFaces[i];
+    const cz = cur.z;
+    let j = i - 1;
+    while (j >= 0 && visibleFaces[j].z > cz) {
+      visibleFaces[j + 1] = visibleFaces[j];
+      j--;
+    }
+    visibleFaces[j + 1] = cur;
+  }
+
+  targetCtx.strokeStyle = BG;
+  targetCtx.lineWidth = 1;
+  targetCtx.lineJoin = 'round';
+  const glintW = Math.max(1, scale * 0.025);
+
+  for (let i = 0; i < count; i++) {
+    const it = visibleFaces[i];
+    targetCtx.beginPath();
+    targetCtx.moveTo(it.x0, it.y0);
+    targetCtx.lineTo(it.x1, it.y1);
+    targetCtx.lineTo(it.x2, it.y2);
+    targetCtx.lineTo(it.x3, it.y3);
+    targetCtx.closePath();
+    targetCtx.fillStyle = it.ndotl >= 0.25 ? PANEL : BG;
+    targetCtx.fill();
+    targetCtx.stroke();
+
     if (it.sticker) {
       const ramp = FACE_RAMPS[it.sticker] || { dark: it.sticker, base: it.sticker, bevel: WHITE };
-      const c0 = [
-        (it.verts[0][0] + it.verts[1][0] + it.verts[2][0] + it.verts[3][0]) / 4,
-        (it.verts[0][1] + it.verts[1][1] + it.verts[2][1] + it.verts[3][1]) / 4
-      ];
-      const outerSv = it.verts.map((v) => [c0[0] + (v[0] - c0[0]) * 0.84, c0[1] + (v[1] - c0[1]) * 0.84]);
-      const innerSv = it.verts.map((v) => [c0[0] + (v[0] - c0[0]) * 0.72, c0[1] + (v[1] - c0[1]) * 0.72]);
+      const c0x = (it.x0 + it.x1 + it.x2 + it.x3) * 0.25;
+      const c0y = (it.y0 + it.y1 + it.y2 + it.y3) * 0.25;
+      const ox0 = c0x + (it.x0 - c0x) * 0.84, oy0 = c0y + (it.y0 - c0y) * 0.84;
+      const ox1 = c0x + (it.x1 - c0x) * 0.84, oy1 = c0y + (it.y1 - c0y) * 0.84;
+      const ox2 = c0x + (it.x2 - c0x) * 0.84, oy2 = c0y + (it.y2 - c0y) * 0.84;
+      const ox3 = c0x + (it.x3 - c0x) * 0.84, oy3 = c0y + (it.y3 - c0y) * 0.84;
       const isLit = it.ndotl >= 0.35;
-      poly(outerSv, isLit ? ramp.bevel : ramp.dark);
-      poly(innerSv, isLit ? ramp.base : ramp.dark);
+
+      targetCtx.beginPath();
+      targetCtx.moveTo(ox0, oy0);
+      targetCtx.lineTo(ox1, oy1);
+      targetCtx.lineTo(ox2, oy2);
+      targetCtx.lineTo(ox3, oy3);
+      targetCtx.closePath();
+      targetCtx.fillStyle = isLit ? ramp.bevel : ramp.dark;
+      targetCtx.fill();
+
       if (isLit) {
-        // Subtle specular top facet glint
-        ctx.strokeStyle = ramp.bevel;
-        ctx.lineWidth = Math.max(1, scale * 0.025);
-        ctx.beginPath();
-        ctx.moveTo(outerSv[0][0], outerSv[0][1]);
-        ctx.lineTo(outerSv[1][0], outerSv[1][1]);
-        ctx.stroke();
+        if (ramp.base !== ramp.bevel) {
+          targetCtx.beginPath();
+          targetCtx.moveTo(c0x + (it.x0 - c0x) * 0.72, c0y + (it.y0 - c0y) * 0.72);
+          targetCtx.lineTo(c0x + (it.x1 - c0x) * 0.72, c0y + (it.y1 - c0y) * 0.72);
+          targetCtx.lineTo(c0x + (it.x2 - c0x) * 0.72, c0y + (it.y2 - c0y) * 0.72);
+          targetCtx.lineTo(c0x + (it.x3 - c0x) * 0.72, c0y + (it.y3 - c0y) * 0.72);
+          targetCtx.closePath();
+          targetCtx.fillStyle = ramp.base;
+          targetCtx.fill();
+        }
+        targetCtx.strokeStyle = ramp.bevel;
+        targetCtx.lineWidth = glintW;
+        targetCtx.beginPath();
+        targetCtx.moveTo(ox0, oy0);
+        targetCtx.lineTo(ox1, oy1);
+        targetCtx.stroke();
+        targetCtx.strokeStyle = BG;
+        targetCtx.lineWidth = 1;
       }
     }
   }
@@ -918,14 +1185,14 @@ function getFaceTangents(cubie, normal) {
 }
 
 /* ---------------- UI widgets ---------------- */
-function roundRect(x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
+function roundRect(targetCtx, x, y, w, h, r) {
+  targetCtx.beginPath();
+  targetCtx.moveTo(x + r, y);
+  targetCtx.arcTo(x + w, y, x + w, y + h, r);
+  targetCtx.arcTo(x + w, y + h, x, y + h, r);
+  targetCtx.arcTo(x, y + h, x, y, r);
+  targetCtx.arcTo(x, y, x + w, y, r);
+  targetCtx.closePath();
 }
 
 function fitFont(text, w, h, max) {
@@ -933,146 +1200,133 @@ function fitFont(text, w, h, max) {
   return Math.max(9, Math.round(f));
 }
 
-function drawMuteButton() {
+function drawMuteButtonTo(targetCtx) {
   const { x, y, w, h } = C.mute.rect;
   const muted = SFX.muted;
-  ctx.save();
-  ctx.shadowColor = muted ? RED : NEON;
-  ctx.shadowBlur = 5 * GLOW;
-  roundRect(x, y, w, h, Math.min(7, h * 0.22));
-  ctx.fillStyle = PANEL;
-  ctx.fill();
-  ctx.shadowBlur = 0;
-  ctx.strokeStyle = muted ? RED : BLUE;
-  ctx.lineWidth = 2;
-  ctx.stroke();
+  targetCtx.save();
+  targetCtx.shadowColor = muted ? RED : NEON;
+  targetCtx.shadowBlur = 5 * GLOW;
+  roundRect(targetCtx, x, y, w, h, Math.min(7, h * 0.22));
+  targetCtx.fillStyle = PANEL;
+  targetCtx.fill();
+  targetCtx.shadowBlur = 0;
+  targetCtx.strokeStyle = muted ? RED : BLUE;
+  targetCtx.lineWidth = 2;
+  targetCtx.stroke();
 
   const cx = x + w * 0.5;
   const cy = y + h * 0.5;
   const s = Math.min(w, h) * 0.24;
   // Speaker cone
-  ctx.fillStyle = muted ? DIM : ICE;
-  ctx.beginPath();
-  ctx.moveTo(cx - s * 1.1, cy - s * 0.45);
-  ctx.lineTo(cx - s * 0.45, cy - s * 0.45);
-  ctx.lineTo(cx + s * 0.2, cy - s * 0.95);
-  ctx.lineTo(cx + s * 0.2, cy + s * 0.95);
-  ctx.lineTo(cx - s * 0.45, cy + s * 0.45);
-  ctx.lineTo(cx - s * 1.1, cy + s * 0.45);
-  ctx.closePath();
-  ctx.fill();
+  targetCtx.fillStyle = muted ? DIM : ICE;
+  targetCtx.beginPath();
+  targetCtx.moveTo(cx - s * 1.1, cy - s * 0.45);
+  targetCtx.lineTo(cx - s * 0.45, cy - s * 0.45);
+  targetCtx.lineTo(cx + s * 0.2, cy - s * 0.95);
+  targetCtx.lineTo(cx + s * 0.2, cy + s * 0.95);
+  targetCtx.lineTo(cx - s * 0.45, cy + s * 0.45);
+  targetCtx.lineTo(cx - s * 1.1, cy + s * 0.45);
+  targetCtx.closePath();
+  targetCtx.fill();
 
-  ctx.lineWidth = 2;
-  ctx.lineCap = 'round';
+  targetCtx.lineWidth = 2;
+  targetCtx.lineCap = 'round';
   if (muted) {
-    ctx.strokeStyle = PINK;
-    ctx.beginPath();
-    ctx.moveTo(cx + s * 0.5, cy - s * 0.45);
-    ctx.lineTo(cx + s * 1.15, cy + s * 0.45);
-    ctx.moveTo(cx + s * 1.15, cy - s * 0.45);
-    ctx.lineTo(cx + s * 0.5, cy + s * 0.45);
-    ctx.stroke();
+    targetCtx.strokeStyle = PINK;
+    targetCtx.beginPath();
+    targetCtx.moveTo(cx + s * 0.5, cy - s * 0.45);
+    targetCtx.lineTo(cx + s * 1.15, cy + s * 0.45);
+    targetCtx.moveTo(cx + s * 1.15, cy - s * 0.45);
+    targetCtx.lineTo(cx + s * 0.5, cy + s * 0.45);
+    targetCtx.stroke();
   } else {
-    ctx.strokeStyle = NEON;
-    ctx.beginPath();
-    ctx.arc(cx + s * 0.25, cy, s * 0.55, -0.7, 0.7);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(cx + s * 0.25, cy, s * 0.95, -0.65, 0.65);
-    ctx.stroke();
+    targetCtx.strokeStyle = NEON;
+    targetCtx.beginPath();
+    targetCtx.arc(cx + s * 0.25, cy, s * 0.55, -0.7, 0.7);
+    targetCtx.stroke();
+    targetCtx.beginPath();
+    targetCtx.arc(cx + s * 0.25, cy, s * 0.95, -0.65, 0.65);
+    targetCtx.stroke();
   }
-  ctx.restore();
+  targetCtx.restore();
 }
 
-function drawActionButton(c, danger) {
+function drawActionButtonTo(targetCtx, c, danger) {
   const { x, y, w, h } = c.rect;
-  ctx.save();
-  if (danger) { ctx.shadowColor = RED; ctx.shadowBlur = 8 * GLOW; }
-  else { ctx.shadowColor = NEON; ctx.shadowBlur = 6 * GLOW; }
-  roundRect(x, y, w, h, Math.min(9, h * 0.18));
-  ctx.fillStyle = PANEL;
-  ctx.fill();
-  ctx.shadowBlur = 0;
-  ctx.strokeStyle = danger ? RED : BLUE;
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  ctx.fillStyle = danger ? PINK : ICE;
-  ctx.font = 'bold ' + fitFont(c.label, w - 14, h, L.fonts.action) + 'px monospace';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(c.label, x + w / 2, y + h / 2 + 1);
-  ctx.restore();
+  targetCtx.save();
+  if (danger) { targetCtx.shadowColor = RED; targetCtx.shadowBlur = 8 * GLOW; }
+  else { targetCtx.shadowColor = NEON; targetCtx.shadowBlur = 6 * GLOW; }
+  roundRect(targetCtx, x, y, w, h, Math.min(9, h * 0.18));
+  targetCtx.fillStyle = PANEL;
+  targetCtx.fill();
+  targetCtx.shadowBlur = 0;
+  targetCtx.strokeStyle = danger ? RED : BLUE;
+  targetCtx.lineWidth = 2;
+  targetCtx.stroke();
+  targetCtx.fillStyle = danger ? PINK : ICE;
+  targetCtx.font = 'bold ' + fitFont(c.label, w - 14, h, L.fonts.action) + 'px monospace';
+  targetCtx.textAlign = 'center';
+  targetCtx.textBaseline = 'middle';
+  targetCtx.fillText(c.label, x + w / 2, y + h / 2 + 1);
+  targetCtx.restore();
 }
 
-function drawSlider(key) {
+function drawSliderTrackTo(targetCtx, key) {
+  const r = C[key].rect;
+  const vertical = key === 'vslide';
+  const pad = L.knob;
+  const cx = ccx(C[key]), cy = ccy(C[key]);
+  const tick = 12 * clamp(L.u, 0.8, 1.4);
+  targetCtx.save();
+  if (vertical) {
+    targetCtx.strokeStyle = BLUE;
+    targetCtx.lineWidth = Math.max(3, 5 * L.u);
+    targetCtx.beginPath();
+    targetCtx.moveTo(cx, r.y + pad);
+    targetCtx.lineTo(cx, r.y + r.h - pad);
+    targetCtx.stroke();
+    targetCtx.strokeStyle = TEAL;
+    targetCtx.lineWidth = 2;
+    for (let d = 0; d < 360; d += 90) {
+      const ty = r.y + pad + (d / 360) * (r.h - 2 * pad);
+      targetCtx.beginPath();
+      targetCtx.moveTo(cx - tick, ty);
+      targetCtx.lineTo(cx + tick, ty);
+      targetCtx.stroke();
+    }
+  } else {
+    targetCtx.strokeStyle = BLUE;
+    targetCtx.lineWidth = Math.max(3, 5 * L.u);
+    targetCtx.beginPath();
+    targetCtx.moveTo(r.x + pad, cy);
+    targetCtx.lineTo(r.x + r.w - pad, cy);
+    targetCtx.stroke();
+    targetCtx.strokeStyle = TEAL;
+    targetCtx.lineWidth = 2;
+    for (let d = 0; d < 360; d += 90) {
+      const tx = r.x + pad + (d / 360) * (r.w - 2 * pad);
+      targetCtx.beginPath();
+      targetCtx.moveTo(tx, cy - tick);
+      targetCtx.lineTo(tx, cy + tick);
+      targetCtx.stroke();
+    }
+  }
+  targetCtx.restore();
+}
+
+function drawSliderDynamic(key) {
   const r = C[key].rect;
   const deg = sliderDeg(key);
   const vertical = key === 'vslide';
   const t = deg / 360;
   const pad = L.knob;
   const cx = ccx(C[key]), cy = ccy(C[key]);
-  ctx.save();
-  if (vertical) {
-    // track
-    ctx.strokeStyle = BLUE;
-    ctx.lineWidth = Math.max(3, 5 * L.u);
-    ctx.beginPath();
-    ctx.moveTo(cx, r.y + pad);
-    ctx.lineTo(cx, r.y + r.h - pad);
-    ctx.stroke();
-    // ticks every 90°
-    ctx.strokeStyle = TEAL;
-    ctx.lineWidth = 2;
-    const tick = 12 * clamp(L.u, 0.8, 1.4);
-    for (let d = 0; d < 360; d += 90) {
-      const ty = r.y + pad + (d / 360) * (r.h - 2 * pad);
-      ctx.beginPath();
-      ctx.moveTo(cx - tick, ty);
-      ctx.lineTo(cx + tick, ty);
-      ctx.stroke();
-    }
-    // knob
-    const ky = r.y + pad + t * (r.h - 2 * pad);
-    ctx.shadowColor = NEON;
-    ctx.shadowBlur = 8 * GLOW;
-    ctx.beginPath();
-    ctx.arc(cx, ky, L.knob, 0, Math.PI * 2);
-    ctx.fillStyle = NEON;
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.strokeStyle = ICE;
-    ctx.lineWidth = 2;
-    ctx.stroke();
-  } else {
-    ctx.strokeStyle = BLUE;
-    ctx.lineWidth = Math.max(3, 5 * L.u);
-    ctx.beginPath();
-    ctx.moveTo(r.x + pad, cy);
-    ctx.lineTo(r.x + r.w - pad, cy);
-    ctx.stroke();
-    ctx.strokeStyle = TEAL;
-    ctx.lineWidth = 2;
-    const tick = 12 * clamp(L.u, 0.8, 1.4);
-    for (let d = 0; d < 360; d += 90) {
-      const tx = r.x + pad + (d / 360) * (r.w - 2 * pad);
-      ctx.beginPath();
-      ctx.moveTo(tx, cy - tick);
-      ctx.lineTo(tx, cy + tick);
-      ctx.stroke();
-    }
-    const kx = r.x + pad + t * (r.w - 2 * pad);
-    ctx.shadowColor = NEON;
-    ctx.shadowBlur = 8 * GLOW;
-    ctx.beginPath();
-    ctx.arc(kx, cy, L.knob, 0, Math.PI * 2);
-    ctx.fillStyle = NEON;
-    ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.strokeStyle = ICE;
-    ctx.lineWidth = 2;
-    ctx.stroke();
-  }
-  // value readout (position decided by the active layout)
+  const sprite = ensureKnobSprite();
+  const spriteSize = 2 * (L.knob + knobPad);
+  const kx = vertical ? cx : r.x + pad + t * (r.w - 2 * pad);
+  const ky = vertical ? r.y + pad + t * (r.h - 2 * pad) : cy;
+  ctx.drawImage(sprite, kx - (L.knob + knobPad), ky - (L.knob + knobPad), spriteSize, spriteSize);
+
   const vp = key === 'vslide' ? L.labels.vViewVal : L.labels.hViewVal;
   if (vp) {
     ctx.fillStyle = ICE;
@@ -1081,42 +1335,41 @@ function drawSlider(key) {
     ctx.textBaseline = 'middle';
     ctx.fillText(Math.round(deg) + '°', vp.x, vp.y);
   }
-  ctx.restore();
 }
 
 /* ---------------- background / chrome ---------------- */
-function drawBackground() {
-  ctx.fillStyle = BG;
-  ctx.fillRect(0, 0, VW, VH);
+function drawBackgroundTo(targetCtx) {
+  targetCtx.fillStyle = BG;
+  targetCtx.fillRect(0, 0, VW, VH);
   // faint tech grid
   const step = 40 * clamp(L.u, 0.85, 1.5);
-  ctx.strokeStyle = PANEL;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  for (let i = step; i < VW; i += step) { ctx.moveTo(i, 0); ctx.lineTo(i, VH); }
-  for (let j = step; j < VH; j += step) { ctx.moveTo(0, j); ctx.lineTo(VW, j); }
-  ctx.stroke();
+  targetCtx.strokeStyle = PANEL;
+  targetCtx.lineWidth = 1;
+  targetCtx.beginPath();
+  for (let i = step; i < VW; i += step) { targetCtx.moveTo(i, 0); targetCtx.lineTo(i, VH); }
+  for (let j = step; j < VH; j += step) { targetCtx.moveTo(0, j); targetCtx.lineTo(VW, j); }
+  targetCtx.stroke();
   // frame (kept inside the safe area)
   const o = 6;
   const fx = insets.l + o, fy = insets.t + o;
   const fw = VW - insets.l - insets.r - 2 * o;
   const fh = VH - insets.t - insets.b - 2 * o;
-  ctx.strokeStyle = BLUE;
-  ctx.lineWidth = 3;
-  ctx.strokeRect(fx, fy, fw, fh);
-  ctx.strokeStyle = NEON;
-  ctx.lineWidth = 1;
-  ctx.strokeRect(fx + 6, fy + 6, fw - 12, fh - 12);
+  targetCtx.strokeStyle = BLUE;
+  targetCtx.lineWidth = 3;
+  targetCtx.strokeRect(fx, fy, fw, fh);
+  targetCtx.strokeStyle = NEON;
+  targetCtx.lineWidth = 1;
+  targetCtx.strokeRect(fx + 6, fy + 6, fw - 12, fh - 12);
   // Crisp corner brackets
   const cLen = Math.round(clamp(Math.min(fw, fh) * 0.04, 14, 28));
-  ctx.strokeStyle = ICE;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(fx, fy + cLen); ctx.lineTo(fx, fy); ctx.lineTo(fx + cLen, fy);
-  ctx.moveTo(fx + fw - cLen, fy); ctx.lineTo(fx + fw, fy); ctx.lineTo(fx + fw, fy + cLen);
-  ctx.moveTo(fx, fy + fh - cLen); ctx.lineTo(fx, fy + fh); ctx.lineTo(fx + cLen, fy + fh);
-  ctx.moveTo(fx + fw - cLen, fy + fh); ctx.lineTo(fx + fw, fy + fh); ctx.lineTo(fx + fw, fy + fh - cLen);
-  ctx.stroke();
+  targetCtx.strokeStyle = ICE;
+  targetCtx.lineWidth = 2;
+  targetCtx.beginPath();
+  targetCtx.moveTo(fx, fy + cLen); targetCtx.lineTo(fx, fy); targetCtx.lineTo(fx + cLen, fy);
+  targetCtx.moveTo(fx + fw - cLen, fy); targetCtx.lineTo(fx + fw, fy); targetCtx.lineTo(fx + fw, fy + cLen);
+  targetCtx.moveTo(fx, fy + fh - cLen); targetCtx.lineTo(fx, fy + fh); targetCtx.lineTo(fx + cLen, fy + fh);
+  targetCtx.moveTo(fx + fw - cLen, fy + fh); targetCtx.lineTo(fx + fw, fy + fh); targetCtx.lineTo(fx + fw, fy + fh - cLen);
+  targetCtx.stroke();
 }
 
 function bestStr() {
@@ -1124,64 +1377,102 @@ function bestStr() {
          (best.moves === null ? '---' : best.moves) + ' mv';
 }
 
-function drawHUD(now) {
-  const t = timerOn ? performance.now() - startTime : elapsed;
+function ensurePlayChromeCache() {
+  const sig = `${getBgSig()}|${best.time}|${best.moves}|${SFX.muted}`;
+  if (playChromeCache && playChromeSig === sig) return playChromeCache;
+  const bg = ensureBgCache();
+  playChromeCache = makeCacheCanvas(VW, VH, DPR);
+  const cctx = playChromeCache.getContext('2d', { alpha: false });
+  cctx.setTransform(1, 0, 0, 1, 0, 0);
+  cctx.drawImage(bg, 0, 0);
+  cctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  // Static HUD chrome
   const top = L.hudTop;
   const padL = insets.l + Math.max(16, VW * 0.018);
   const padR = VW - insets.r - Math.max(16, VW * 0.018);
-  ctx.save();
-  ctx.textBaseline = 'middle';
-  // logo
-  ctx.shadowColor = NEON;
-  ctx.shadowBlur = 10 * GLOW;
-  ctx.fillStyle = GOLD;
-  ctx.font = 'bold ' + L.fonts.hudLogo + 'px monospace';
-  ctx.textAlign = 'left';
-  ctx.fillText('RUBIX', padL, top + L.hudH * (portrait ? 0.32 : 0.5));
-  ctx.shadowBlur = 0;
-  // time + moves
+  cctx.save();
+  cctx.textBaseline = 'middle';
+  cctx.shadowColor = NEON;
+  cctx.shadowBlur = 10 * GLOW;
+  cctx.fillStyle = GOLD;
+  cctx.font = 'bold ' + L.fonts.hudLogo + 'px monospace';
+  cctx.textAlign = 'left';
+  cctx.fillText('RUBIX', padL, top + L.hudH * (portrait ? 0.32 : 0.5));
+  cctx.shadowBlur = 0;
+
   const statX = portrait ? [VW * 0.64, VW * 0.87] : [VW * 0.38, VW * 0.57];
-  ctx.textAlign = 'center';
-  for (let i = 0; i < 2; i++) {
-    const x = statX[i];
-    ctx.fillStyle = DIM;
-    ctx.font = 'bold ' + L.fonts.hudLabel + 'px monospace';
-    ctx.fillText(i === 0 ? 'TIME' : 'MOVES', x, top + L.hudH * 0.30);
-    ctx.fillStyle = i === 0 ? WHITE : LIME;
-    ctx.font = 'bold ' + L.fonts.hudVal + 'px monospace';
-    ctx.fillText(i === 0 ? fmtTime(t) : String(moves).padStart(3, '0'), x, top + L.hudH * 0.70);
-  }
-  // best record
+  cctx.textAlign = 'center';
+  cctx.fillStyle = DIM;
+  cctx.font = 'bold ' + L.fonts.hudLabel + 'px monospace';
+  cctx.fillText('TIME', statX[0], top + L.hudH * 0.30);
+  cctx.fillText('MOVES', statX[1], top + L.hudH * 0.30);
+
   if (portrait) {
-    // narrow screen: second line under the logo, bounded before TIME
     const by = top + L.hudH * 0.74;
-    ctx.textAlign = 'left';
-    ctx.font = 'bold ' + L.fonts.hudSmall + 'px monospace';
+    cctx.textAlign = 'left';
+    cctx.font = 'bold ' + L.fonts.hudSmall + 'px monospace';
     const timeLeft = statX[0] - L.fonts.hudVal * 2.6;
     const bestLabel = 'BEST ';
-    const bestLabelW = ctx.measureText(bestLabel).width;
+    const bestLabelW = cctx.measureText(bestLabel).width;
     const maxValW = Math.max(50, timeLeft - padL - bestLabelW - 8);
-    ctx.fillStyle = DIM;
-    ctx.fillText(bestLabel, padL, by);
-    ctx.fillStyle = ICE;
-    ctx.fillText(bestStr(), padL + bestLabelW, by, maxValW);
+    cctx.fillStyle = DIM;
+    cctx.fillText(bestLabel, padL, by);
+    cctx.fillStyle = ICE;
+    cctx.fillText(bestStr(), padL + bestLabelW, by, maxValW);
   } else {
-    ctx.textAlign = 'right';
-    ctx.fillStyle = DIM;
-    ctx.font = 'bold ' + L.fonts.hudSmall + 'px monospace';
-    ctx.fillText('BEST', padR, top + L.hudH * 0.30);
-    ctx.fillStyle = ICE;
-    ctx.font = 'bold ' + L.fonts.hudValSm + 'px monospace';
-    ctx.fillText(bestStr(), padR, top + L.hudH * 0.66);
+    cctx.textAlign = 'right';
+    cctx.fillStyle = DIM;
+    cctx.font = 'bold ' + L.fonts.hudSmall + 'px monospace';
+    cctx.fillText('BEST', padR, top + L.hudH * 0.30);
+    cctx.fillStyle = ICE;
+    cctx.font = 'bold ' + L.fonts.hudValSm + 'px monospace';
+    cctx.fillText(bestStr(), padR, top + L.hudH * 0.66);
   }
-  // divider under the HUD strip (kept inside the inner frame)
-  ctx.strokeStyle = BLUE;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(insets.l + 12, top + L.hudH + 1);
-  ctx.lineTo(VW - insets.r - 12, top + L.hudH + 1);
-  ctx.stroke();
-  ctx.restore();
+
+  cctx.strokeStyle = BLUE;
+  cctx.lineWidth = 2;
+  cctx.beginPath();
+  cctx.moveTo(insets.l + 12, top + L.hudH + 1);
+  cctx.lineTo(VW - insets.r - 12, top + L.hudH + 1);
+  cctx.stroke();
+
+  // Section labels
+  cctx.textAlign = 'center';
+  cctx.fillStyle = DIM;
+  cctx.font = 'bold ' + L.fonts.section + 'px monospace';
+  const lb = L.labels;
+  if (lb.vView) {
+    cctx.textAlign = lb.vView.align === 'left' ? 'left' : 'center';
+    cctx.fillText('VERTICAL VIEW', lb.vView.x, lb.vView.y);
+  }
+  if (lb.hView) {
+    cctx.textAlign = lb.hView.align === 'left' ? 'left' : 'center';
+    cctx.fillText('HORIZONTAL VIEW', lb.hView.x, lb.hView.y);
+  }
+  cctx.restore();
+
+  // Static action buttons, slider tracks, and mute button
+  for (const k of actionKeys) drawActionButtonTo(cctx, C[k], k === 'quit');
+  drawSliderTrackTo(cctx, 'vslide');
+  drawSliderTrackTo(cctx, 'hslide');
+  drawMuteButtonTo(cctx);
+
+  playChromeSig = sig;
+  return playChromeCache;
+}
+
+function drawHUDDynamic(now) {
+  const t = timerOn ? Math.max(0, now - startTime) : elapsed;
+  const statX = portrait ? [VW * 0.64, VW * 0.87] : [VW * 0.38, VW * 0.57];
+  const vy = L.hudTop + L.hudH * 0.70;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = 'bold ' + L.fonts.hudVal + 'px monospace';
+  ctx.fillStyle = WHITE;
+  ctx.fillText(fmtTime(t), statX[0], vy);
+  ctx.fillStyle = LIME;
+  ctx.fillText(String(moves).padStart(3, '0'), statX[1], vy);
 }
 
 function fmtTime(ms) {
@@ -1197,152 +1488,213 @@ function blinkOn(now, ms = 500) {
 }
 
 /* ---------------- screens ---------------- */
+function ensureTitleStaticCache() {
+  const sig = `${getBgSig()}|${best.time}|${best.moves}|${SFX.muted}`;
+  if (titleStaticCache && titleStaticSig === sig) return titleStaticCache;
+  const bg = ensureBgCache();
+  titleStaticCache = makeCacheCanvas(VW, VH, DPR);
+  const tctx = titleStaticCache.getContext('2d', { alpha: false });
+  tctx.setTransform(1, 0, 0, 1, 0, 0);
+  tctx.drawImage(bg, 0, 0);
+  tctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  const cx = VW / 2;
+  const m = Math.min(VW, VH);
+  const maxTextW = Math.max(160, VW - insets.l - insets.r - 44);
+  tctx.save();
+  tctx.textAlign = 'center';
+  tctx.textBaseline = 'middle';
+  tctx.shadowColor = NEON;
+  tctx.shadowBlur = 26 * GLOW;
+  tctx.fillStyle = WHITE;
+  tctx.font = 'bold ' + Math.round(clamp(m * 0.145, 34, 92)) + 'px monospace';
+  tctx.fillText('RUBIX', cx, VH * 0.635, maxTextW);
+  tctx.shadowBlur = 12 * GLOW;
+  tctx.fillStyle = NEON;
+  tctx.fillText('RUBIX', cx, VH * 0.635, maxTextW);
+  tctx.shadowBlur = 0;
+  tctx.fillStyle = ICE;
+  tctx.font = 'bold ' + Math.round(clamp(m * 0.022, 10, 18)) + 'px monospace';
+  tctx.fillText('A R C A D I C   C U B E   S O L V E R', cx, VH * 0.725, maxTextW);
+  if (best.time !== null && best.moves !== null) {
+    tctx.fillStyle = LIME;
+    tctx.font = 'bold ' + Math.round(clamp(m * 0.02, 10, 16)) + 'px monospace';
+    tctx.fillText('RECORD  ' + fmtTime(best.time) + '  ·  ' + best.moves + ' MOVES', cx, VH * 0.785, maxTextW);
+  }
+  tctx.fillStyle = DIM;
+  tctx.font = 'bold ' + Math.round(clamp(m * 0.017, 9, 14)) + 'px monospace';
+  tctx.fillText('DRAG A CUBE FACE TO ROTATE ITS SLICE', cx, VH * 0.875, maxTextW);
+  tctx.fillText('USE SLIDERS OR DRAG BACKGROUND TO ROTATE VIEW', cx, VH * 0.92, maxTextW);
+  tctx.restore();
+  drawMuteButtonTo(tctx);
+
+  titleStaticSig = sig;
+  return titleStaticCache;
+}
+
 function drawTitle(now) {
-  drawBackground();
+  const staticBg = ensureTitleStaticCache();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(staticBg, 0, 0);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
   const cx = VW / 2;
   const m = Math.min(VW, VH);
   const maxTextW = Math.max(160, VW - insets.l - insets.r - 44);
   // decorative spinning cube
   const sc = clamp(Math.min(VW * 0.15, VH * 0.085), 22, 80);
-  const cy = VH * 0.25;
-  const a = now * 0.00045;
-  drawCube(cx, cy, sc, a, 0.5, now);
-  // logo
-  ctx.save();
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
+  drawCube(cx, VH * 0.25, sc, now * 0.00045, 0.5, now, ctx);
+
   if (blinkOn(now)) {
     ctx.fillStyle = GOLD;
     ctx.font = 'bold ' + Math.round(clamp(m * 0.03, 13, 22)) + 'px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
     ctx.fillText(isCoarse ? 'TAP TO START' : 'CLICK OR TAP TO START', cx, VH * 0.53, maxTextW);
   }
-  ctx.shadowColor = NEON;
-  ctx.shadowBlur = 26 * GLOW;
-  ctx.fillStyle = WHITE;
-  ctx.font = 'bold ' + Math.round(clamp(m * 0.145, 34, 92)) + 'px monospace';
-  ctx.fillText('RUBIX', cx, VH * 0.635, maxTextW);
-  ctx.shadowBlur = 12 * GLOW;
-  ctx.fillStyle = NEON;
-  ctx.fillText('RUBIX', cx, VH * 0.635, maxTextW);
-  ctx.shadowBlur = 0;
-  ctx.fillStyle = ICE;
-  ctx.font = 'bold ' + Math.round(clamp(m * 0.022, 10, 18)) + 'px monospace';
-  ctx.fillText('A R C A D I C   C U B E   S O L V E R', cx, VH * 0.725, maxTextW);
-  if (best.time !== null && best.moves !== null) {
-    ctx.fillStyle = LIME;
-    ctx.font = 'bold ' + Math.round(clamp(m * 0.02, 10, 16)) + 'px monospace';
-    ctx.fillText('RECORD  ' + fmtTime(best.time) + '  ·  ' + best.moves + ' MOVES', cx, VH * 0.785, maxTextW);
+}
+
+function ensureCubeCache() {
+  const sig = `${VW}|${VH}|${DPR}|${cubeVersion}|${yaw}|${pitch}`;
+  if (cubeCache && cubeCacheSig === sig) return cubeCache;
+  const R = Math.ceil(L.cube.scale * 2.85 + 8);
+  const bx = Math.max(0, Math.floor(L.cube.cx - R));
+  const by = Math.max(0, Math.floor(L.cube.cy - R));
+  const bw = Math.min(VW - bx, Math.ceil(L.cube.cx + R) - bx);
+  const bh = Math.min(VH - by, Math.ceil(L.cube.cy + R) - by);
+  if (!cubeCache || cubeCacheBw !== bw || cubeCacheBh !== bh) {
+    cubeCache = makeCacheCanvas(bw, bh, DPR);
+    cubeCacheCtx = cubeCache.getContext('2d');
+    cubeCacheBw = bw;
+    cubeCacheBh = bh;
   }
-  ctx.fillStyle = DIM;
-  ctx.font = 'bold ' + Math.round(clamp(m * 0.017, 9, 14)) + 'px monospace';
-  ctx.fillText('DRAG A CUBE FACE TO ROTATE ITS SLICE', cx, VH * 0.875, maxTextW);
-  ctx.fillText('USE SLIDERS OR DRAG BACKGROUND TO ROTATE VIEW', cx, VH * 0.92, maxTextW);
-  ctx.restore();
-  drawMuteButton();
+  cubeCacheBx = bx;
+  cubeCacheBy = by;
+  cubeCacheCtx.setTransform(1, 0, 0, 1, 0, 0);
+  cubeCacheCtx.clearRect(0, 0, cubeCache.width, cubeCache.height);
+  cubeCacheCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawCube(L.cube.cx - bx, L.cube.cy - by, L.cube.scale, yaw, pitch, 0, cubeCacheCtx);
+  cubeCacheSig = sig;
+  return cubeCache;
 }
 
 function drawPlay(now) {
-  drawBackground();
-  drawHUD(now);
-  // section labels (positions decided by the active layout)
-  ctx.save();
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = DIM;
-  ctx.font = 'bold ' + L.fonts.section + 'px monospace';
-  const lb = L.labels;
-  const label = (txt, l) => {
-    if (!l) return;
-    ctx.textAlign = l.align === 'left' ? 'left' : 'center';
-    ctx.fillText(txt, l.x, l.y);
-    ctx.textAlign = 'center';
-  };
-  label('VERTICAL VIEW', lb.vView);
-  label('HORIZONTAL VIEW', lb.hView);
-  ctx.restore();
-  // the cube
-  drawCube(L.cube.cx, L.cube.cy, L.cube.scale, yaw, pitch, now);
-  // highlight actively dragged cubie face
+  const chrome = ensurePlayChromeCache();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(chrome, 0, 0);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  drawHUDDynamic(now);
+
+  // Cube: blit cached layer when stationary, draw directly during animation/orbit
+  if (!anim && !viewDrag && !dragKey) {
+    const cc = ensureCubeCache();
+    ctx.drawImage(cc, cubeCacheBx, cubeCacheBy, cubeCacheBw, cubeCacheBh);
+  } else {
+    drawCube(L.cube.cx, L.cube.cy, L.cube.scale, yaw, pitch, now, ctx);
+  }
+
+  // Highlight actively dragged cubie face (2-pass crisp glow, zero shadowBlur)
   if (cubeDrag && !cubeDrag.triggered && cubeDrag.verts) {
+    const v = cubeDrag.verts;
     ctx.save();
-    ctx.strokeStyle = GOLD;
-    ctx.lineWidth = Math.max(2, 3 * L.u);
-    ctx.shadowColor = GOLD;
-    ctx.shadowBlur = 12 * GLOW;
     ctx.beginPath();
-    ctx.moveTo(cubeDrag.verts[0][0], cubeDrag.verts[0][1]);
-    for (let i = 1; i < cubeDrag.verts.length; i++) {
-      ctx.lineTo(cubeDrag.verts[i][0], cubeDrag.verts[i][1]);
-    }
+    ctx.moveTo(v[0][0], v[0][1]);
+    for (let i = 1; i < v.length; i++) ctx.lineTo(v[i][0], v[i][1]);
     ctx.closePath();
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = GOLD;
+    ctx.globalAlpha = 0.35;
+    ctx.lineWidth = Math.max(5, 7 * L.u);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = Math.max(2, 3 * L.u);
     ctx.stroke();
     ctx.restore();
   }
-  // controls
-  for (const k of actionKeys) drawActionButton(C[k], k === 'quit');
-  drawSlider('vslide');
-  drawSlider('hslide');
-  drawMuteButton();
+
+  drawSliderDynamic('vslide');
+  drawSliderDynamic('hslide');
 }
 
-function drawEnd(now) {
-  drawBackground();
+function ensureEndStaticCache(now) {
+  const sig = `${getBgSig()}|${elapsed}|${moves}|${endRecT}|${endRecM}|${best.time}|${best.moves}|${SFX.muted}`;
+  if (endStaticCache && endStaticSig === sig) return endStaticCache;
+  const bg = ensureBgCache();
+  endStaticCache = makeCacheCanvas(VW, VH, DPR);
+  const ectx = endStaticCache.getContext('2d', { alpha: false });
+  ectx.setTransform(1, 0, 0, 1, 0, 0);
+  ectx.drawImage(bg, 0, 0);
+  ectx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
   const cx = VW / 2;
   const m = Math.min(VW, VH);
   const maxTextW = Math.max(160, VW - insets.l - insets.r - 44);
   const sc = clamp(Math.min(VW * 0.14, VH * 0.072), 20, 60);
-  drawCube(cx, Math.max(insets.t + 16 + sc * 2.72, VH * 0.24), sc, -Math.PI / 4, -0.35, now);
-  ctx.save();
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.shadowColor = LIME;
-  ctx.shadowBlur = 18 * GLOW;
-  ctx.fillStyle = LIME;
-  ctx.font = 'bold ' + Math.round(clamp(m * 0.065, 20, 46)) + 'px monospace';
-  ctx.fillText('CUBE SOLVED', cx, VH * 0.47, maxTextW);
-  ctx.shadowBlur = 0;
+  drawCube(cx, Math.max(insets.t + 16 + sc * 2.72, VH * 0.24), sc, -Math.PI / 4, -0.35, now, ectx);
+  ectx.save();
+  ectx.textAlign = 'center';
+  ectx.textBaseline = 'middle';
+  ectx.shadowColor = LIME;
+  ectx.shadowBlur = 18 * GLOW;
+  ectx.fillStyle = LIME;
+  ectx.font = 'bold ' + Math.round(clamp(m * 0.065, 20, 46)) + 'px monospace';
+  ectx.fillText('CUBE SOLVED', cx, VH * 0.47, maxTextW);
+  ectx.shadowBlur = 0;
   const sx = Math.max(VW * 0.16, 80);
-  ctx.fillStyle = DIM;
-  ctx.font = 'bold ' + Math.round(clamp(m * 0.02, 11, 16)) + 'px monospace';
-  ctx.fillText('TIME', cx - sx, VH * 0.56);
-  ctx.fillText('MOVES', cx + sx, VH * 0.56);
-  ctx.fillStyle = WHITE;
-  ctx.font = 'bold ' + Math.round(clamp(m * 0.045, 16, 34)) + 'px monospace';
-  ctx.fillText(fmtTime(elapsed), cx - sx, VH * 0.625);
-  ctx.fillStyle = LIME;
-  ctx.fillText(String(moves), cx + sx, VH * 0.625);
+  ectx.fillStyle = DIM;
+  ectx.font = 'bold ' + Math.round(clamp(m * 0.02, 11, 16)) + 'px monospace';
+  ectx.fillText('TIME', cx - sx, VH * 0.56);
+  ectx.fillText('MOVES', cx + sx, VH * 0.56);
+  ectx.fillStyle = WHITE;
+  ectx.font = 'bold ' + Math.round(clamp(m * 0.045, 16, 34)) + 'px monospace';
+  ectx.fillText(fmtTime(elapsed), cx - sx, VH * 0.625);
+  ectx.fillStyle = LIME;
+  ectx.fillText(String(moves), cx + sx, VH * 0.625);
   if (endRecT || endRecM) {
-    ctx.shadowColor = GOLD;
-    ctx.shadowBlur = 14 * GLOW;
-    ctx.fillStyle = GOLD;
-    ctx.font = 'bold ' + Math.round(clamp(m * 0.035, 14, 24)) + 'px monospace';
-    if (endRecT && endRecM) ctx.fillText('★ DOUBLE NEW RECORD ★', cx, VH * 0.70, maxTextW);
-    else if (endRecT) ctx.fillText('★ NEW RECORD — TIME ★', cx, VH * 0.70, maxTextW);
-    else ctx.fillText('★ NEW RECORD — MOVES ★', cx, VH * 0.70, maxTextW);
-    ctx.shadowBlur = 0;
-  }
-  if (blinkOn(now)) {
-    ctx.fillStyle = ICE;
-    ctx.font = 'bold ' + Math.round(clamp(m * 0.028, 13, 20)) + 'px monospace';
-    ctx.fillText(isCoarse ? 'TAP TO PLAY AGAIN' : 'CLICK OR TAP TO PLAY AGAIN', cx, VH * 0.845, maxTextW);
+    ectx.shadowColor = GOLD;
+    ectx.shadowBlur = 14 * GLOW;
+    ectx.fillStyle = GOLD;
+    ectx.font = 'bold ' + Math.round(clamp(m * 0.035, 14, 24)) + 'px monospace';
+    if (endRecT && endRecM) ectx.fillText('★ DOUBLE NEW RECORD ★', cx, VH * 0.70, maxTextW);
+    else if (endRecT) ectx.fillText('★ NEW RECORD — TIME ★', cx, VH * 0.70, maxTextW);
+    else ectx.fillText('★ NEW RECORD — MOVES ★', cx, VH * 0.70, maxTextW);
+    ectx.shadowBlur = 0;
   }
   if (best.time !== null && best.moves !== null) {
-    ctx.fillStyle = DIM;
-    ctx.font = 'bold ' + Math.round(clamp(m * 0.018, 10, 14)) + 'px monospace';
-    ctx.fillText('BEST  ' + fmtTime(best.time) + '  ·  ' + best.moves + ' MOVES', cx, VH * 0.925, maxTextW);
+    ectx.fillStyle = DIM;
+    ectx.font = 'bold ' + Math.round(clamp(m * 0.018, 10, 14)) + 'px monospace';
+    ectx.fillText('BEST  ' + fmtTime(best.time) + '  ·  ' + best.moves + ' MOVES', cx, VH * 0.925, maxTextW);
   }
-  ctx.restore();
-  drawMuteButton();
+  ectx.restore();
+  drawMuteButtonTo(ectx);
+
+  endStaticSig = sig;
+  return endStaticCache;
+}
+
+function drawEnd(now) {
+  const staticEnd = ensureEndStaticCache(now);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(staticEnd, 0, 0);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  if (blinkOn(now)) {
+    const m = Math.min(VW, VH);
+    const maxTextW = Math.max(160, VW - insets.l - insets.r - 44);
+    ctx.fillStyle = ICE;
+    ctx.font = 'bold ' + Math.round(clamp(m * 0.028, 13, 20)) + 'px monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(isCoarse ? 'TAP TO PLAY AGAIN' : 'CLICK OR TAP TO PLAY AGAIN', VW / 2, VH * 0.845, maxTextW);
+  }
 }
 
 /* ---------------- input ---------------- */
 function toLogical(e) {
-  const r = canvas.getBoundingClientRect();
-  const rw = r.width || VW || 1;
-  const rh = r.height || VH || 1;
   return [
-    (e.clientX - r.left) / rw * VW,
-    (e.clientY - r.top) / rh * VH
+    (e.clientX - canvasRect.left) / canvasRect.width * VW,
+    (e.clientY - canvasRect.top) / canvasRect.height * VH
   ];
 }
 function inRect(p, r, pad = L.touchPad) {
@@ -1402,6 +1754,7 @@ canvas.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   if (e.pointerType === 'mouse' && e.button !== 0) return;
   SFX.unlock();
+  updateCanvasRect();
   const now = performance.now();
   const p = toLogical(e);
 
@@ -1478,18 +1831,19 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 
 canvas.addEventListener('pointermove', (e) => {
-  if (screen !== 'play') { clearDrags(); canvas.style.cursor = 'pointer'; return; }
+  if (screen !== 'play') { clearDrags(); setCursor('pointer'); return; }
   if (activePointerId !== null && e.pointerId !== activePointerId) return;
   const p = toLogical(e);
 
-  // Dynamic cursor style when hovering on play screen
+  // Dynamic cursor style when hovering on play screen (skip on touch)
   if (!dragKey && !cubeDrag && !viewDrag) {
+    if (e.pointerType === 'touch') return;
     if (hitControl(p, controlKeys)) {
-      canvas.style.cursor = 'pointer';
+      setCursor('pointer');
     } else if (hitTestCube(p)) {
-      canvas.style.cursor = 'grab';
+      setCursor('grab');
     } else {
-      canvas.style.cursor = 'default';
+      setCursor('default');
     }
     return;
   }
@@ -1500,7 +1854,7 @@ canvas.addEventListener('pointermove', (e) => {
   }
 
   if (cubeDrag && !cubeDrag.triggered) {
-    canvas.style.cursor = 'grabbing';
+    setCursor('grabbing');
     const dx = p[0] - cubeDrag.start[0];
     const dy = p[1] - cubeDrag.start[1];
     const delta = [dx, dy];
@@ -1566,7 +1920,7 @@ function endPointerDrag(e) {
     try { canvas.releasePointerCapture(e.pointerId); } catch (err) {}
   }
   clearDrags();
-  canvas.style.cursor = screen === 'play' ? 'default' : 'pointer';
+  setCursor(screen === 'play' ? 'default' : 'pointer');
 }
 canvas.addEventListener('pointerup', endPointerDrag);
 canvas.addEventListener('pointercancel', endPointerDrag);
